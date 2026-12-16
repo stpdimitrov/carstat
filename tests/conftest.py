@@ -11,3 +11,43 @@ def fixture_html():
         return (FIX / name).read_bytes()
 
     return load
+
+
+# ---- Postgres (set CARSTAT_TEST_DATABASE_URL; CI provides a service container) ----------------------
+import os  # noqa: E402
+
+import pytest_asyncio  # noqa: E402
+
+PG_URL = os.environ.get("CARSTAT_TEST_DATABASE_URL")
+
+
+@pytest.fixture(scope="session")
+def pg_url():
+    if not PG_URL:
+        pytest.skip("CARSTAT_TEST_DATABASE_URL not set")
+    from sqlalchemy import create_engine, text
+
+    from carstat.storage.db import normalize_url
+    from carstat.storage.migrate import upgrade
+
+    eng = create_engine(normalize_url(PG_URL))
+    with eng.begin() as c:
+        c.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+    eng.dispose()
+    upgrade(PG_URL)
+    return PG_URL
+
+
+@pytest_asyncio.fixture
+async def sessions(pg_url):
+    from sqlalchemy import text
+
+    from carstat.storage.db import make_engine, make_sessionmaker
+
+    engine = make_engine(pg_url)
+    async with engine.begin() as c:
+        await c.execute(
+            text("TRUNCATE record_history, records, raw_responses, jobs, sites, api_keys RESTART IDENTITY CASCADE")
+        )
+    yield make_sessionmaker(engine)
+    await engine.dispose()

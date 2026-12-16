@@ -61,7 +61,7 @@ class Router:
 
     async def fetch(self, req: FetchRequest) -> FetchResult:
         key = self._profile_key(req)
-        profile = self.profiles.get(key) if key else None
+        profile = await self.profiles.get(key) if key else None
         if key and profile is None:
             profile = SiteProfile(domain=key)
         start, is_probe = self._start(req, profile)
@@ -168,14 +168,16 @@ class Router:
                     profile.apianything = res.meta["apianything"]
                 if req.selectors:
                     profile.selectors = dict(req.selectors)
-                self.profiles.put(profile)
+                await self.profiles.put(profile)
             return FetchResult(
                 status=JobStatus.DONE,
                 route=wr,
                 domain=key,
                 attempts=attempts,
                 data=res.data,
-                meta=res.meta | ({"final_url": res.final_url} if res.final_url else {}),
+                meta=res.meta
+                | ({"final_url": res.final_url} if res.final_url else {})
+                | ({"content_type": res.content_type} if res.content_type else {}),
                 raw_size=len(res.raw) if res.raw else None,
                 raw=res.raw,
             )
@@ -188,7 +190,7 @@ class Router:
                 profile.last_block_reason = block_reason
             # Forget the winning route so the next run probes from the bottom.
             profile.winning_route = None
-            self.profiles.put(profile)
+            await self.profiles.put(profile)
         status = JobStatus.NO_DATA if saw_empty and not blocked else JobStatus.NEEDS_HUMAN
         # Keep the last page we actually saw, for debugging the hand-off (what did the wall look like?).
         return FetchResult(

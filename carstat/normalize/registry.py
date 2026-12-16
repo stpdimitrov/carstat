@@ -1,0 +1,109 @@
+"""Schema registry. A schema = pydantic model + field aliases + dedupe key + optional enrich step.
+
+Core stays domain-agnostic: domain knowledge lives only in the schema modules registered here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, ClassVar
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from carstat.normalize.parse import parse_date, parse_number
+
+_REGISTRY: dict[str, type[BaseRecord]] = {}
+
+
+def url_hash(url: str) -> str:
+    u = url.strip().split("#", 1)[0].rstrip("/").lower()
+    return hashlib.sha256(u.encode()).hexdigest()[:32]
+
+
+class BaseRecord(BaseModel):
+    """Fields every schema has. Unknown source fields go to `attributes`."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: ClassVar[str] = "base"
+    # canonical field -> source keys (already passed through parse.key_of)
+    aliases: ClassVar[dict[str, tuple[str, ...]]] = {
+        "title": ("title", "name", "headline", "label"),
+        "url": ("url", "link", "href", "detailurl", "permalink", "canonical"),
+        "price": ("price", "amount", "cost", "currentbid", "currentprice", "saleprice", "offers"),
+        "currency": ("currency", "pricecurrency"),
+        "date": ("date", "datetime", "posted", "posteddate", "published", "saledate", "auctiondate", "enddate"),
+        "description": ("description", "details", "summary", "text"),
+        "image": ("image", "img", "imageurl", "thumbnail", "photo"),
+    }
+    # JSON-LD @type values that indicate this schema
+    jsonld_types: ClassVar[tuple[str, ...]] = ()
+
+    title: str | None = None
+    url: str | None = None
+    price: Decimal | None = None
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    date: datetime | None = None
+    description: str | None = None
+    image: str | None = None
+    attributes: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("price", mode="before")
+    @classmethod
+    def _price(cls, v: Any) -> Any:
+        return parse_number(v) if isinstance(v, str) else v
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def _date(cls, v: Any) -> Any:
+        return parse_date(v) if isinstance(v, (str, int, float)) else v
+
+    @classmethod
+    def enrich(cls, data: dict[str, Any]) -> dict[str, Any]:
+        """Derive missing fields from text (schema-specific). Must not overwrite existing values."""
+        return data
+
+    def dedupe_key(self, source: str | None) -> str:
+        if self.url:
+            return "u:" + url_hash(self.url)
+        basis = f"{source}|{self.title}|{self.price}|{self.date}"
+        return "h:" + hashlib.sha256(basis.encode()).hexdigest()[:32]
+
+
+def register[T: type[BaseRecord]](cls: T) -> T:
+    _REGISTRY[cls.name] = cls
+    return cls
+
+
+def get_schema(name: str) -> type[BaseRecord]:
+    _load()
+    if name not in _REGISTRY:
+        raise KeyError(f"unknown schema {name!r}; known: {sorted(_REGISTRY)}")
+    return _REGISTRY[name]
+
+
+def schema_names() -> list[str]:
+    _load()
+    return sorted(_REGISTRY)
+
+
+def all_schemas() -> list[type[BaseRecord]]:
+    _load()
+    return list(_REGISTRY.values())
+
+
+_loaded = False
+
+
+def _load() -> None:
+    global _loaded
+    if not _loaded:
+        import carstat.normalize.schemas  # noqa: F401  (registers built-ins)
+
+        _loaded = True
+
+
+Detector = Callable[[dict[str, Any]], bool]

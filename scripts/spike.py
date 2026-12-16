@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from carstat.app import build_router
+from carstat.app import build_app
 from carstat.core.models import FetchRequest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", stream=sys.stderr)
@@ -54,7 +54,8 @@ def summarize(data: Any) -> str:
 
 async def main(only: set[int] | None) -> None:
     out: list[dict[str, Any]] = []
-    with build_router() as router:
+    async with build_app(use_db=False) as app:
+        router = app.router
         for i, (name, req) in enumerate(CASES):
             if only and i not in only:
                 continue

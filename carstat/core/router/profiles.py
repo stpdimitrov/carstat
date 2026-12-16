@@ -1,4 +1,4 @@
-"""Per-domain route memory. Phase 1: JSON file. Phase 2 replaces it with the Postgres `sites` table."""
+"""Per-domain route memory. Postgres store: carstat.storage.profiles. JSON/memory stores: CLI without DB, tests."""
 
 from __future__ import annotations
 
@@ -27,19 +27,19 @@ class SiteProfile(BaseModel):
 
 
 class ProfileStore(Protocol):
-    def get(self, domain: str) -> SiteProfile | None: ...
-    def put(self, profile: SiteProfile) -> None: ...
+    async def get(self, domain: str) -> SiteProfile | None: ...
+    async def put(self, profile: SiteProfile) -> None: ...
 
 
 class MemoryProfileStore:
     def __init__(self) -> None:
         self._d: dict[str, SiteProfile] = {}
 
-    def get(self, domain: str) -> SiteProfile | None:
+    async def get(self, domain: str) -> SiteProfile | None:
         p = self._d.get(domain)
         return p.model_copy(deep=True) if p else None
 
-    def put(self, profile: SiteProfile) -> None:
+    async def put(self, profile: SiteProfile) -> None:
         self._d[profile.domain] = profile.model_copy(deep=True)
 
 
@@ -53,11 +53,11 @@ class JsonProfileStore:
             return {}
         return dict(json.loads(self.path.read_text() or "{}"))
 
-    def get(self, domain: str) -> SiteProfile | None:
+    async def get(self, domain: str) -> SiteProfile | None:
         raw = self._load().get(domain)
         return SiteProfile.model_validate(raw) if raw else None
 
-    def put(self, profile: SiteProfile) -> None:
+    async def put(self, profile: SiteProfile) -> None:
         with self._lock:
             data = self._load()
             data[profile.domain] = profile.model_dump(mode="json")
