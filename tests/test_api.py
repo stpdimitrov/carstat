@@ -192,3 +192,17 @@ async def test_ui_is_served(api):
     r = await api.get("/ui", headers={"X-API-Key": ""})
     assert r.status_code == 200 and "<title>Carstat</title>" in r.text
     assert (await api.get("/", headers={"X-API-Key": ""}, follow_redirects=False)).headers["location"] == "/ui"
+
+
+async def test_url_with_spaces_is_rejected_with_a_hint(api):
+    r = await api.post("/v1/jobs", json={"url": "https://en.bidfax.info/.   search for BMW 550"})
+    assert r.status_code == 422 and "site + query" in r.text and api.queued == []
+    r = await api.post("/v1/jobs", json={"site": "https://www.shop.example/", "query": "blue lamp"})
+    assert r.status_code == 202 and r.json()["domain"] == "shop.example"
+
+
+async def test_site_search_url_override(api):
+    ok = await api.patch("/v1/sites/shop.example", json={"search_url": "https://shop.example/s?q={query}"})
+    assert ok.json()["profile"]["search_url"] == "https://shop.example/s?q={query}"
+    bad = await api.patch("/v1/sites/shop.example", json={"search_url": "https://shop.example/s?q=lamp"})
+    assert bad.status_code == 422

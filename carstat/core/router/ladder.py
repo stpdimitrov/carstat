@@ -201,7 +201,7 @@ class Router:
                 meta={"block_reason": block_reason} if block_reason else {},
             )
 
-        if profile is not None:
+        if profile is not None and req.record_failure:
             profile.last_failure_at = now
             profile.failure_count += 1
             if block_reason:
@@ -211,6 +211,9 @@ class Router:
             profile.winning_route = None
             await self.profiles.put(profile)
         status = JobStatus.NO_DATA if saw_empty and not blocked else JobStatus.NEEDS_HUMAN
+        ran = [a for a in attempts if a.outcome != Outcome.SKIPPED]
+        if ran and ran[-1].status_code in (404, 410) and ran[-1].outcome == Outcome.EMPTY:
+            status = JobStatus.NOT_FOUND  # the site itself says the page doesn't exist (even past a wall)
         # Keep the last page we actually saw, for debugging the hand-off (what did the wall look like?).
         return FetchResult(
             status=status,

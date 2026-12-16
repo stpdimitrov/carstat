@@ -30,7 +30,7 @@ class Alerter:
 
     async def check_job(self, job: dict[str, Any], profile: SiteProfile | None) -> list[str]:
         """Called once per finished job. Returns the alert kinds sent."""
-        if not self.enabled or job.get("status") in (None, "done", "no_data"):
+        if not self.enabled or job.get("status") in (None, "done", "no_data", "not_found"):
             return []
         site = job.get("domain") or job.get("site") or "unknown"
         sent = []

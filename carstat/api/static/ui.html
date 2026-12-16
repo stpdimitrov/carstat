@@ -57,22 +57,36 @@ const fail = (e) => {
   const m = String(e.message || e);
   return `<div class="err">${esc(m)}${m.startsWith("401") ? " · paste an API key above (create one: carstat apikey create ui)" : ""}</div>`;
 };
+// Same rules as carstat.discovery.site_search.split_target:
+// "https://site.com/x" -> url; "https://site.com/ search for blue lamp" or "site.com blue lamp" -> site + query.
+function splitTarget(text) {
+  text = text.trim();
+  const i = text.search(/\s/), head = i < 0 ? text : text.slice(0, i);
+  let rest = i < 0 ? "" : text.slice(i).trim().replace(/^[\s.,:;]+|[\s.,:;]+$/g, "");
+  rest = rest.replace(/^(?:please\s+)?(?:search(?:\s+for)?|find|look\s+for|look\s+up)\s+/i, "") || rest;
+  const isUrl = /^https?:\/\//i.test(head), isDomain = /^[\w-]+(\.[\w-]+)+\/?$/.test(head);
+  if (isUrl && !rest) return { url: head };
+  if ((isUrl || isDomain) && rest) {
+    const host = new URL(isUrl ? head : `https://${head}`).hostname.replace(/^www\./, "");
+    return { site: host, query: rest };
+  }
+  return { query: text };
+}
 const formJSON = (f) => Object.fromEntries([...new FormData(f)].filter(([, v]) => v !== ""));
 
 const views = {
   async Jobs(el) {
     el.innerHTML = `<form class="row" id="nj">
-      <input name="target" placeholder="URL or free-text query" size="48" required>
+      <input name="target" placeholder="URL · or site + words: example.com blue lamp · or just words" size="52" required>
       <input name="site" placeholder="site (optional)" size="16">
       <input name="schema" placeholder="schema (auto)" size="12">
       <select name="max_route">${["stealth","browser","http","learn","catalog"].map((r) => `<option>${r}</option>`).join("")}</select>
       <button class="b">Queue job</button></form><div id="out"></div><div id="list"></div>`;
     $("#nj").onsubmit = async (ev) => {
       ev.preventDefault();
-      const f = formJSON(ev.target), body = { max_route: f.max_route };
-      if (/^https?:\/\//.test(f.target)) body.url = f.target; else body.query = f.target;
+      const f = formJSON(ev.target), body = { max_route: f.max_route, ...splitTarget(f.target) };
       if (f.site) body.site = f.site; if (f.schema) body.schema = f.schema;
-      try { const j = await api("/v1/jobs", { method: "POST", body: JSON.stringify(body) }); $("#out").innerHTML = `<p class="muted">queued ${esc(j.id)}</p>`; list(); }
+      try { const j = await api("/v1/jobs", { method: "POST", body: JSON.stringify(body) }); $("#out").innerHTML = `<p class="muted">queued ${esc(j.id)}: ${esc(body.url || (body.site ? `search ${body.site} for “${body.query}”` : `“${body.query}”`))}</p>`; list(); }
       catch (e) { $("#out").innerHTML = fail(e); }
     };
     const list = async () => {
@@ -127,6 +141,7 @@ const views = {
         $("#edit").innerHTML = `<h3>${esc(d)}</h3><form class="row" id="sp">
           <select name="winning_route"><option value="">(keep route)</option>${["http","browser","stealth"].map((r) => `<option>${r}</option>`).join("")}</select>
           <input name="rate_per_min" type="number" min="1" placeholder="rate/min"><input name="max_concurrency" type="number" min="1" placeholder="concurrency">
+          <input name="search_url" size="34" placeholder="search page, e.g. https://site/search?q={query}">
           <button class="b">Save</button> <button class="b" type="button" id="reset">Forget site</button></form><div id="sout"></div>`;
         const patch = async (body) => {
           try { await api(`/v1/sites/${encodeURIComponent(d)}`, { method: "PATCH", body: JSON.stringify(body) }); show("Sites"); }
@@ -146,7 +161,7 @@ const views = {
       <button class="b">Add schedule</button></form><div id="out"></div><div id="list"></div>`;
     $("#ns").onsubmit = async (ev) => {
       ev.preventDefault();
-      const f = formJSON(ev.target), job = /^https?:\/\//.test(f.target) ? { url: f.target } : { query: f.target };
+      const f = formJSON(ev.target), job = splitTarget(f.target);
       if (f.site) job.site = f.site;
       try { await api("/v1/schedules", { method: "POST", body: JSON.stringify({ name: f.name, cron: f.cron, job }) }); show("Schedules"); }
       catch (e) { $("#out").innerHTML = fail(e); }

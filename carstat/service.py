@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from carstat.core.models import FetchRequest, FetchResult, JobStatus, Route, utcnow
 from carstat.core.router import Router
+from carstat.discovery import site_search
 from carstat.normalize import normalize
 from carstat.storage import repository as repo
 from carstat.storage.models import Job, RawResponse
@@ -30,7 +31,7 @@ class JobOutcome:
         return self.result.next_route if self.result.status == JobStatus.ESCALATE else None
 
 
-TERMINAL = {"done", "no_data", "needs_human", "error"}
+TERMINAL = {"done", "no_data", "not_found", "needs_human", "error"}
 
 
 def _source(req: FetchRequest, res: FetchResult) -> str | None:
@@ -79,17 +80,19 @@ async def execute_job(
         req = request_of(job)
     req = req.model_copy(update={"pool_max": pool_max, "start_route": start_route or req.start_route})
     try:
-        res = await router.fetch(req)
+        res, search_url = await site_search.fetch(router, req)
         async with sessions() as s, s.begin():
             job = await s.get(Job, jid, with_for_update=True)
             assert job is not None
+            if search_url:  # keep the resolved results page on the job (retries go straight to it)
+                job.request = {**job.request, "url": search_url}
             if res.status == JobStatus.ESCALATE:
                 job.status = "queued"
                 job.attempts = [*(job.attempts or []), *repo.attempts_json(res)]
                 return JobOutcome(str(jid), res, {})
             source = _source(req, res)
             raw = await repo.save_raw(s, job, res, source)
-            stats: dict[str, Any] = {}
+            stats: dict[str, Any] = {"site_search": res.meta["site_search"]} if res.meta.get("site_search") else {}
             if res.data is not None and res.status == JobStatus.DONE:
                 rows = normalize(
                     res.data,
@@ -97,7 +100,7 @@ async def execute_job(
                     source_url=res.meta.get("final_url") or req.url,
                     schema_hint=req.schema_name,
                 )
-                stats = {**await repo.upsert_records(s, rows, job, raw), "schema": rows[0].schema if rows else None}
+                stats |= {**await repo.upsert_records(s, rows, job, raw), "schema": rows[0].schema if rows else None}
             await repo.finish_job(s, job, res, stats)
         return JobOutcome(str(jid), res, stats)
     except Exception as e:
