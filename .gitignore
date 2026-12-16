@@ -11,3 +11,4 @@ __pycache__/
 spike-results/*.html
 spike-results/results.json
 spike-results/log.txt
+dump.rdb
