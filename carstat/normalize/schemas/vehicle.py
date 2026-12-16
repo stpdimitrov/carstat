@@ -1,4 +1,4 @@
-"""Vehicle schema. All car-specific knowledge lives here, not in the core."""
+"""Vehicle plugin: schema + its site mappings. All vehicle-specific knowledge lives in this one module."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pydantic import field_validator
 
 from carstat.normalize.parse import parse_number
 from carstat.normalize.registry import BaseRecord, register
+from carstat.normalize.sites import site_mapping
 
 # ISO 3779: 17 chars, no I/O/Q
 VIN_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b")
@@ -24,6 +25,7 @@ _LOT_RE = re.compile(r"\b(?:stock|lot|item)\s*(?:#|no\.?|number)?\s*:?\s*([A-Z0-
 class Vehicle(BaseRecord):
     name = "vehicle"
     jsonld_types = ("Vehicle", "Car", "Motorcycle", "MotorizedBicycle", "BusOrCoach")
+    detect_keys = ("vin", "odometer", "mileage", "mileagefromodometer", "modelyear")
     aliases: ClassVar[dict[str, tuple[str, ...]]] = BaseRecord.aliases | {
         "vin": ("vin", "vehicleidentificationnumber", "chassis"),
         "year": ("year", "modelyear", "vehiclemodeldate", "productiondate"),
@@ -33,6 +35,7 @@ class Vehicle(BaseRecord):
         "mileage_unit": ("mileageunit", "odometerunit"),
         "source_lot_id": ("lot", "lotid", "lotnumber", "stock", "stocknumber", "stockno", "itemid", "id"),
         "damage": ("damage", "primarydamage", "losstype"),
+        "date": ("date", "saledate", "auctiondate", "enddate"),
         "location": ("location", "branch", "yard", "city"),
     }
 
@@ -124,3 +127,14 @@ class Vehicle(BaseRecord):
         if vin or self.source_lot_id:
             return f"v:{vin or ''}:{source or ''}:{self.source_lot_id or ''}"
         return super().dedupe_key(source)
+
+
+@site_mapping("iaai", "vehicle")
+def _iaai(row: dict[str, Any]) -> dict[str, Any]:
+    # api-anything iaai.searchVehicles -> {title, url, details}; details is free text the schema parses.
+    out = {"title": row.get("title"), "url": row.get("url"), "description": row.get("details")}
+    # ACV = IAA's actual-cash-value estimate, not a price: keep it as an attribute (tracked in history).
+    m = re.search(r"ACV:?\s*([$€£]?\s?[\d,.]+\s*(?:[A-Z]{3})?)", str(row.get("details") or ""))
+    if m:
+        out["acv"] = m.group(1).strip()
+    return out

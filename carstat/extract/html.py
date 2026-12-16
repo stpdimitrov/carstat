@@ -1,6 +1,6 @@
 """Generic, domain-agnostic extraction from a Scrapling page.
 
-Phase 1 returns: page basics, JSON-LD objects (most sites publish Product/Vehicle/Offer data there),
+Phase 1 returns: page basics, JSON-LD objects (most sites publish Product/Offer/Event/... data there),
 and any user-named CSS selectors. Selectors use Scrapling's adaptive mode, so when a site's layout
 changes the saved element fingerprint is used to relocate them.
 Domain schemas/normalization come in Phase 2.

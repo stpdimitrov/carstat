@@ -130,3 +130,14 @@ def test_migration_downgrade_and_upgrade(pg_url):
 
     downgrade(pg_url, "base")
     upgrade(pg_url)
+
+
+async def test_plugin_schema_stored_without_migration(sessions, monkeypatch):
+    import tests.plugins.job_posting  # noqa: F401  (registers job_posting)
+
+    res = AdapterResult(outcome=Outcome.OK, data=[{"role": "SRE", "org": "Acme", "link": "https://jobs.example/7"}])
+    out = await run_job(FetchRequest(url="https://jobs.example/list"), router_with(sessions, res), sessions)
+    assert out.stats["schema"] == "job_posting" and out.stats["new"] == 1
+    async with sessions() as s:
+        rec = (await s.scalars(select(Record))).one()
+        assert rec.schema_name == "job_posting" and rec.data["employer"] == "Acme"

@@ -5,7 +5,8 @@ Universal scraping service. One router in front of two libraries, used as depend
 - [api-anything](https://github.com/goodnight000/api-anything): learned JSON operations for sites (catalog + learn)
 - [Scrapling](https://github.com/D4Vinci/Scrapling): HTTP fetch, browser rendering, anti-bot stealth, adaptive selectors
 
-Domain-agnostic: no car-specific logic in the core.
+**Domain-agnostic.** The core (router, block detector, extraction, storage, normalizer pipeline, CLI) knows no
+data domain; `tests/test_universal.py` enforces it. Cars are one example plugin, like products or listings.
 
 ## Status: Phase 2 (core)
 
@@ -43,8 +44,8 @@ All settings: `carstat/config.py` (env prefix `CARSTAT_`).
 
 ```sh
 uv run carstat fetch https://books.toscrape.com/ -s price=.price_color::text
-uv run carstat fetch "BMW 550 lots"
-uv run carstat fetch camry --site iaai.com
+uv run carstat fetch "hacker news sqlite"      # free text -> api-anything catalog
+uv run carstat fetch sqlite --site hn.algolia.com
 uv run carstat fetch https://site.com/x --start stealth -v
 uv run carstat fetch https://shop.example/item --schema product   # store into Postgres (default)
 uv run carstat fetch https://site.com/x --no-db                   # no DB: JSON route memory, nothing stored
@@ -74,7 +75,29 @@ Per row: per-site mapping (`normalize/sites.py`) → alias mapping → schema `e
 extractor (hook, off) → pydantic validation. Invalid rows are stored with `errors`, never dropped, and never
 overwrite a valid record. Schemas (`normalize/schemas/`): `vehicle` (VIN + source lot), `product` (SKU / URL),
 `real_estate` (listing id / URL), `generic` (canonical URL hash). Auto-detected from JSON-LD `@type` or field
-names; force with `--schema`. Add a domain = add one module with `@register`.
+names; force with `--schema`. Unknown data falls back to `generic`.
+
+### Adding a data type (no core changes, no migration)
+
+```python
+# myplugins/job_posting.py
+from carstat.normalize.registry import BaseRecord, register
+from carstat.normalize.sites import site_mapping
+
+@register
+class JobPosting(BaseRecord):
+    name = "job_posting"
+    jsonld_types = ("JobPosting",)          # auto-detect from JSON-LD
+    detect_keys = ("salary", "employer")    # auto-detect from field names
+    employer: str | None = None
+    salary: str | None = None
+
+@site_mapping("jobs.example", "job_posting")   # optional, per-source field mapping
+def _m(row): return {"title": row["role"], "employer": row["org"], "url": row["link"]}
+```
+
+Load it with `CARSTAT_PLUGINS=myplugins.job_posting`. Records land in the same `records` table (JSONB),
+with dedupe, history and invalid-row handling for free. Working example: `tests/plugins/job_posting.py`.
 
 ## Layout
 

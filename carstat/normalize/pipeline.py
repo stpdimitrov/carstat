@@ -87,16 +87,17 @@ def detect_schema(rows: list[dict[str, Any]], hint: str | None = None) -> str:
         t = r.get("@type")
         types.update(t if isinstance(t, list) else [t] if isinstance(t, str) else [])
         keys.update(key_of(k) for k in r)
-    for sch in all_schemas():
+    schemas = all_schemas()
+    for sch in schemas:
         if types & set(sch.jsonld_types):
             return sch.name
-    if keys & {"vin", "odometer", "mileage"}:
-        return "vehicle"
-    if keys & {"bedrooms", "sqm", "floorsize"}:
-        return "real_estate"
-    if keys & {"sku", "gtin", "asin", "mpn"}:
-        return "product"
-    return "generic"
+    # Most distinctive key matches win; the schemas declare their own keys (core knows no domain).
+    best, best_n = "generic", 0
+    for sch in schemas:
+        n = len(keys & set(sch.detect_keys))
+        if n > best_n:
+            best, best_n = sch.name, n
+    return best
 
 
 # ---- one row ------------------------------------------------------------------------------------------

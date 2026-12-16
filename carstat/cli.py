@@ -1,8 +1,8 @@
 """carstat CLI.
 
 carstat fetch https://example.com/page --select price=.price
-carstat fetch "BMW 550 lots"
-carstat fetch "camry" --site iaai.com
+carstat fetch "hacker news sqlite"          # free text -> api-anything catalog
+carstat fetch sqlite --site hn.algolia.com
 carstat profile example.com
 """
 

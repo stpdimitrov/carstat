@@ -7,6 +7,7 @@ from carstat.normalize.registry import BaseRecord, register
 class Product(BaseRecord):
     name = "product"
     jsonld_types = ("Product", "IndividualProduct", "ProductModel")
+    detect_keys = ("sku", "gtin", "gtin13", "asin", "mpn")
     aliases: ClassVar[dict[str, tuple[str, ...]]] = BaseRecord.aliases | {
         "sku": ("sku", "productid", "itemid", "asin", "gtin", "gtin13", "mpn"),
         "brand": ("brand", "manufacturer"),

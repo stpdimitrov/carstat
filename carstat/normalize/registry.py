@@ -6,7 +6,6 @@ Core stays domain-agnostic: domain knowledge lives only in the schema modules re
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -35,12 +34,14 @@ class BaseRecord(BaseModel):
         "url": ("url", "link", "href", "detailurl", "permalink", "canonical"),
         "price": ("price", "amount", "cost", "currentbid", "currentprice", "saleprice", "offers"),
         "currency": ("currency", "pricecurrency"),
-        "date": ("date", "datetime", "posted", "posteddate", "published", "saledate", "auctiondate", "enddate"),
+        "date": ("date", "datetime", "posted", "posteddate", "published", "enddate"),
         "description": ("description", "details", "summary", "text"),
         "image": ("image", "img", "imageurl", "thumbnail", "photo"),
     }
     # JSON-LD @type values that indicate this schema
     jsonld_types: ClassVar[tuple[str, ...]] = ()
+    # Source field names (key_of-normalized) that are distinctive for this schema, for auto-detection
+    detect_keys: ClassVar[tuple[str, ...]] = ()
 
     title: str | None = None
     url: str | None = None
@@ -99,11 +100,17 @@ _loaded = False
 
 
 def _load() -> None:
+    """Import built-in schema plugins, then any extra plugin modules from CARSTAT_PLUGINS
+    (comma-separated module paths). A plugin module registers schemas with @register and site
+    mappings with @site_mapping; adding a data type never touches core code."""
     global _loaded
-    if not _loaded:
-        import carstat.normalize.schemas  # noqa: F401  (registers built-ins)
+    if _loaded:
+        return
+    _loaded = True
+    import importlib
+    import os
 
-        _loaded = True
+    import carstat.normalize.schemas  # noqa: F401  (registers built-ins)
 
-
-Detector = Callable[[dict[str, Any]], bool]
+    for mod in filter(None, (m.strip() for m in os.environ.get("CARSTAT_PLUGINS", "").split(","))):
+        importlib.import_module(mod)

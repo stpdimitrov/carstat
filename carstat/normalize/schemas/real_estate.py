@@ -8,6 +8,7 @@ from carstat.normalize.registry import BaseRecord, register
 class RealEstate(BaseRecord):
     name = "real_estate"
     jsonld_types = ("RealEstateListing", "Residence", "Apartment", "House", "SingleFamilyResidence", "Accommodation")
+    detect_keys = ("bedrooms", "bathrooms", "sqm", "floorsize", "listingid")
     aliases: ClassVar[dict[str, tuple[str, ...]]] = BaseRecord.aliases | {
         "listing_id": ("listingid", "propertyid", "ref", "reference", "id"),
         "address": ("address", "location", "streetaddress"),

@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     store_raw_bodies: bool = True
     # Normalizer
     llm_extraction: bool = False  # pluggable LLM extractor, off by default
+    # Extra schema/site-mapping plugin modules, comma-separated (read by normalize.registry at load)
+    plugins: str = ""
     # Router
     reprobe_after_days: int = 7
 

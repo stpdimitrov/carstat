@@ -51,7 +51,9 @@ class FetchRequest(BaseModel):
     op: str | None = None
     op_args: dict[str, Any] | None = None
     learn: LearnSpec | None = None
-    schema_name: str | None = Field(default=None, alias="schema")  # vehicle|product|real_estate|generic|...
+    schema_name: str | None = Field(
+        default=None, alias="schema"
+    )  # any registered schema; None = auto-detect, fallback generic
     selectors: dict[str, str] = Field(default_factory=dict)  # name -> css, for HTML routes
     wait_selector: str | None = None
     start_route: Route | None = None  # force a start rung (debug)
