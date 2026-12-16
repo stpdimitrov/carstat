@@ -50,6 +50,7 @@ _WEAK_MARKERS: list[tuple[str, str]] = [
 _CHALLENGE_RE = [(re.compile(p, re.I), r) for p, r in _CHALLENGE_MARKERS]
 _WEAK_RE = [(re.compile(p, re.I), r) for p, r in _WEAK_MARKERS]
 WEAK_THIN_CHARS = 1_500
+RENDERED_TRUST_CHARS = 500  # rendered DOM with this much text and no challenge markers beats stale headers
 
 _JS_SHELL_MARKERS = re.compile(
     r"(?:you need to enable javascript|please enable javascript|javascript is (?:required|disabled)"
@@ -87,14 +88,18 @@ def detect(
     for rx, reason in _CHALLENGE_RE:
         if rx.search(html):
             return Detection(Verdict.BLOCKED, reason)
-    if h.get("cf-mitigated") == "challenge":
-        return Detection(Verdict.BLOCKED, "cloudflare cf-mitigated header")
-    if status in BLOCK_STATUSES:
-        return Detection(Verdict.BLOCKED, BLOCK_STATUSES[status])
     text_len = visible_text_len(html)
+    # A browser's status/headers can belong to an earlier hop (e.g. the 403 challenge before a solved
+    # redirect), while its DOM is what the page shows now. So for rendered pages a rich DOM with no
+    # challenge markers wins over stale status/headers.
+    rich_rendered = rendered and text_len >= RENDERED_TRUST_CHARS
+    if h.get("cf-mitigated") == "challenge" and not rich_rendered:
+        return Detection(Verdict.BLOCKED, "cloudflare cf-mitigated header")
+    if status in BLOCK_STATUSES and not rich_rendered:
+        return Detection(Verdict.BLOCKED, BLOCK_STATUSES[status])
     if status == 503 and ("cloudflare" in h.get("server", "").lower() or text_len < WEAK_THIN_CHARS):
         return Detection(Verdict.BLOCKED, "503 from edge")
-    if status is not None and status >= 400:
+    if status is not None and status >= 400 and not (rich_rendered and status in BLOCK_STATUSES):
         # 404/410/5xx are real errors, not bot walls: don't escalate to stealth for them.
         return Detection(Verdict.EMPTY, f"http {status}")
     if text_len < WEAK_THIN_CHARS:

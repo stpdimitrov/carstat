@@ -62,3 +62,26 @@ def test_selectors_matched_nothing(fixture_html):
     html = fixture_html("static_product.html")
     assert detect(200, html, expected_hits=0).verdict == Verdict.NEEDS_JS
     assert detect(200, html, expected_hits=0, rendered=True).verdict == Verdict.EMPTY
+
+
+def test_rendered_solved_page_ignores_stale_challenge_headers(fixture_html):
+    # After solve_cloudflare the browser's headers/status can still be the challenge hop's.
+    html = fixture_html("normal_with_cf_script.html")
+    assert detect(200, html, {"cf-mitigated": "challenge"}, rendered=True).verdict == Verdict.OK
+    assert detect(403, html, {"cf-mitigated": "challenge"}, rendered=True).verdict == Verdict.OK
+
+
+def test_rendered_challenge_dom_still_blocked(fixture_html):
+    html = fixture_html("cloudflare_challenge.html")
+    assert detect(200, html, {"cf-mitigated": "challenge"}, rendered=True).verdict == Verdict.BLOCKED
+
+
+def test_rendered_thin_page_with_challenge_header_still_blocked():
+    assert detect(200, b"<html><body>hi</body></html>", {"cf-mitigated": "challenge"}, rendered=True).verdict == (
+        Verdict.BLOCKED
+    )
+
+
+def test_unrendered_challenge_header_blocks(fixture_html):
+    html = fixture_html("normal_with_cf_script.html")
+    assert detect(200, html, {"cf-mitigated": "challenge"}).verdict == Verdict.BLOCKED

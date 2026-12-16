@@ -35,7 +35,8 @@ CASES: list[tuple[str, FetchRequest]] = [
     ),
     (
         "Cloudflare-protected (nopecha demo)",
-        FetchRequest(url="https://nopecha.com/demo/cloudflare", selectors={"links": "#padded_content a::text"}),
+        # No selectors: after the solve the demo redirects to /demo, so judge the page itself.
+        FetchRequest(url="https://nopecha.com/demo/cloudflare"),
     ),
     ("free-text query via catalog", FetchRequest(query="BMW 550 lots")),
 ]
