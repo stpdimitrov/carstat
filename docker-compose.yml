@@ -1,5 +1,23 @@
-# Local dependencies. API and workers run on the host (`carstat api`, `carstat worker ...`);
-# Phase 4 adds them here as containers.
+# Full local stack: docker compose up -d --build   (API on http://localhost:8000, UI at /ui)
+# Deps only (run api/workers on the host with uv): docker compose up -d postgres redis
+x-carstat: &carstat
+  build: .
+  image: carstat:local
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    CARSTAT_DATABASE_URL: postgresql+psycopg://carstat:carstat@postgres:5432/carstat
+    CARSTAT_REDIS_URL: redis://redis:6379/0
+  volumes:
+    - carstatdata:/data
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -8,7 +26,7 @@ services:
       POSTGRES_PASSWORD: carstat
       POSTGRES_DB: carstat
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -18,13 +36,39 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redisdata:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       retries: 10
+
+  migrate:
+    <<: *carstat
+    restart: "no"
+    command: ["db", "upgrade"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  api:
+    <<: *carstat
+    command: ["api", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 15s
+      retries: 5
+  worker-light:
+    <<: *carstat
+    command: ["worker", "light"]
+  worker-browser:
+    <<: *carstat
+    command: ["worker", "browser"]
+    shm_size: 1gb  # Chromium needs more than Docker's 64 MB default /dev/shm
+
 volumes:
   pgdata:
   redisdata:
+  carstatdata:

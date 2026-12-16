@@ -34,3 +34,19 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy carstat
       - run: uv run pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build image
+        run: >-
+          docker build -t carstat:ci
+          --build-arg PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.12-slim-bookworm
+          --build-arg NODE_IMAGE=public.ecr.aws/docker/library/node:22-bookworm-slim .
+      - name: smoke test image
+        run: |
+          docker run --rm carstat:ci --help
+          docker run --rm --entrypoint api-anything carstat:ci --version
+          docker run --rm --entrypoint python carstat:ci -c "import carstat.api.main, carstat.workers.settings"
+          docker run --rm --shm-size 1g -v "$PWD/scripts:/scripts:ro" --entrypoint python carstat:ci /scripts/image_smoke.py

@@ -8,12 +8,13 @@ Universal scraping service. One router in front of two libraries, used as depend
 **Domain-agnostic.** The core (router, block detector, extraction, storage, normalizer pipeline, CLI) knows no
 data domain; `tests/test_universal.py` enforces it. Cars are one example plugin, like products or listings.
 
-## Status: Phase 3 (service, local)
+## Status: Phase 4 (ops, local)
 
 Phase 1: router ladder, adapters, block detector, CLI. Phase 2: Postgres + Alembic, site profiles in the
 DB, universal normalizer with a schema registry, job pipeline. Phase 3: HTTP API, Redis queues with two
-worker pools, per-domain rate limits, webhooks, API keys, multi-site discovery. Ops (phase 4) and Render
-deployment (phase 5) come next.
+worker pools, per-domain rate limits, webhooks, API keys, multi-site discovery. Phase 4: schedules,
+alerts, Prometheus metrics, JSON logs, Docker image + full compose stack, web UI, faster stealth.
+Render deployment (phase 5) comes next.
 
 ```
 request (url | query | site+query)
@@ -60,6 +61,19 @@ uv run python scripts/spike.py   # phase-1 spike on 3 sites + a free-text query
 Exit code 0 = done, 2 = needs_human / no_data. Output is JSON: route that won, every attempt with
 its outcome, and extracted data (page basics, JSON-LD, named selectors).
 
+## Run everything in Docker
+
+```sh
+cp .env.example .env                # optional: alerts, proxy, ...
+docker compose up -d --build        # postgres, redis, migrate, api, worker-light, worker-browser
+docker compose exec api carstat apikey create ui
+open http://localhost:8000/ui       # paste the key; Jobs, Records, Sites, Schedules
+```
+
+One image serves every role (`carstat api`, `carstat worker light|browser`); it bundles Scrapling's
+Chromium and Node 22 + api-anything. Ports bind to 127.0.0.1 only. Data (browser profiles, adaptive
+selector DB) lives in the `carstatdata` volume.
+
 ## Service (local)
 
 ```sh
@@ -88,6 +102,9 @@ curl -s -X PATCH localhost:8000/v1/sites/site.com -H "X-API-Key: $KEY" -d '{"rat
 | `GET /v1/records/export` | stream CSV or JSON |
 | `GET/PATCH /v1/sites[/{domain}]` | learned site profiles; force a route, selectors, rate, concurrency, or reset |
 | `GET /health` | Postgres + Redis (no key) |
+| `GET/POST /v1/schedules`, `GET/PATCH/DELETE /v1/schedules/{id}`, `POST /v1/schedules/{id}/run` | recurring jobs (cron, UTC) |
+| `GET /metrics` | Prometheus (no key) |
+| `GET /ui` | web UI (no key for the page; it calls the API with the key you paste) |
 
 How a job runs: every job starts on the **light** queue (rungs 1-3). If it needs a browser the router
 returns `escalate` and the job moves to the **browser** queue, continuing from that rung (a block goes
@@ -97,6 +114,32 @@ Crashes retry with backoff (`CARSTAT_MAX_TRIES`). A free-text query without a si
 job per candidate site from the api-anything catalog; the parent closes when all children finish. A
 `webhook_url` gets one POST when the job (or parent) finishes. `CARSTAT_AUTH_REQUIRED=false` turns keys
 off for local use.
+
+## Ops
+
+**Schedules.** `POST /v1/schedules {"name": "lamps", "cron": "0 */6 * * *", "job": {...same body as /v1/jobs}}`.
+The light worker checks due schedules every minute (one tick across all workers; rows claimed with
+`FOR UPDATE SKIP LOCKED`). Missed runs are not replayed, and a run is skipped while the previous one is
+still queued or running. Each run is a normal job (`schedule_id` set; webhook included).
+
+**Alerts.** Set `CARSTAT_ALERT_WEBHOOK_URL` (Slack-compatible JSON) and/or SMTP settings. Sent when a job
+ends `needs_human` and when a site fails `CARSTAT_ALERT_FAILURE_STREAK` jobs in a row; at most one per
+site and kind per `CARSTAT_ALERT_COOLDOWN_S`.
+
+**Metrics** (`/metrics`, computed from Postgres + Redis, so every process counts): `carstat_jobs_total`
+by status and pool, `carstat_route_attempts_24h` and mean ms by rung and outcome,
+`carstat_site_success_ratio_24h`, `carstat_job_seconds_24h` p50/p95 by winning route, `carstat_records`,
+`carstat_schedules`, `carstat_queue_depth`.
+
+**Logs.** One JSON object per line on stderr; inside a worker every line carries `job_id` and `pool`
+(`docker compose logs worker-browser | grep <job id>`). `CARSTAT_LOG_JSON=false` for plain text.
+
+**Stealth latency.** Browser routes keep one warm browser per site per worker (LRU, at most
+`CARSTAT_BROWSER_MAX_SESSIONS`, closed after `CARSTAT_BROWSER_SESSION_IDLE_S`), with a persistent profile
+per site under `<home>/browser-profiles/`. The Cloudflare clearance cookie survives between pages and
+worker restarts, so usually only the first page of a site pays for a challenge solve. Pages with no
+challenge markers skip Scrapling's ~5 s Turnstile poll. Locally: a stealth page with no challenge went
+from 6.2 s (one-shot browser) to 0.5 s (warm). `CARSTAT_BROWSER_SESSIONS=false` restores one-shot browsers.
 
 ## Data model (Postgres)
 
@@ -157,6 +200,8 @@ carstat/
   api/                    FastAPI app, API keys, request/response schemas
   workers/                arq tasks (light/browser pools), Redis domain limiter, webhooks
   discovery/fanout.py     free-text query -> one child job per candidate site
+  ops/                    scheduler, alerts, Prometheus metrics, JSON logs
+  api/static/ui.html      web UI (no build step)
   cli.py, app.py, config.py
 ```
 

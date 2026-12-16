@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from carstat.adapters.scrapling.sessions import BrowserSessions
 from carstat.config import Settings
 from carstat.core.block_detector import Verdict, detect
 from carstat.core.models import AdapterResult, FetchRequest, Outcome, Route
@@ -82,9 +83,16 @@ class HttpAdapter(_ScraplingBase):
         )
 
 
+_SESSION_LEVEL = {"headless", "hide_canvas", "block_webrtc", "proxy"}
+
+
 class BrowserAdapter(_ScraplingBase):
     route = Route.BROWSER
     rendered = True
+
+    def __init__(self, settings: Settings, sessions: BrowserSessions | None = None) -> None:
+        super().__init__(settings)
+        self.sessions = sessions  # warm per-site browsers; None = one-shot browser per page
 
     def _browser_kwargs(self, req: FetchRequest) -> dict[str, Any]:
         assert req.url
@@ -101,10 +109,14 @@ class BrowserAdapter(_ScraplingBase):
         return kw
 
     async def _get(self, req: FetchRequest) -> Any:
+        assert req.url
+        kw = self._browser_kwargs(req)
+        if self.sessions is not None:
+            site = req.domain or "_"
+            return await self.sessions.fetch(site, req.url, **{k: v for k, v in kw.items() if k not in _SESSION_LEVEL})
         from scrapling.fetchers import StealthyFetcher
 
-        assert req.url
-        return await StealthyFetcher.async_fetch(req.url, **self._browser_kwargs(req))
+        return await StealthyFetcher.async_fetch(req.url, **kw)
 
 
 class StealthAdapter(BrowserAdapter):

@@ -9,22 +9,35 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy import Select, select, text
 
 from carstat import __version__
 from carstat.api.auth import Auth
-from carstat.api.schemas import JobIn, JobOut, JobRef, Page, RecordOut, SiteOut, SitePatch
+from carstat.api.schemas import (
+    JobIn,
+    JobOut,
+    JobRef,
+    Page,
+    RecordOut,
+    ScheduleIn,
+    ScheduleOut,
+    SchedulePatch,
+    SiteOut,
+    SitePatch,
+)
 from carstat.api.state import ApiState
 from carstat.config import Settings, get_settings
-from carstat.core.models import FetchRequest, Route
+from carstat.core.models import FetchRequest, Route, utcnow
 from carstat.core.router.profiles import SiteProfile
 from carstat.normalize import schema_names
+from carstat.ops import scheduler
 from carstat.service import submit_job
-from carstat.storage.models import Job, JobRecord, Record, RecordHistory, Site
+from carstat.storage.models import Job, JobRecord, Record, RecordHistory, Schedule, Site
 from carstat.storage.profiles import PgProfileStore
 
 v1 = APIRouter(prefix="/v1", dependencies=[Auth])
@@ -35,15 +48,10 @@ def state(request: Request) -> ApiState:
     return st
 
 
-# ---- jobs --------------------------------------------------------------------------------------------
-
-
-@v1.post("/jobs", status_code=202, response_model=JobRef, tags=["jobs"])
-async def create_job(body: JobIn, request: Request, st: ApiState = Depends(state)) -> JobRef:
-    """Queue a scrape. Never blocks on scraping: poll GET /v1/jobs/{id} or pass webhook_url."""
+def to_request(body: JobIn) -> FetchRequest:
     if body.schema_name and body.schema_name not in schema_names():
         raise HTTPException(422, f"unknown schema {body.schema_name!r}; known: {schema_names()}")
-    req = FetchRequest(
+    return FetchRequest(
         url=str(body.url) if body.url else None,
         query=body.query,
         site=body.site,
@@ -55,6 +63,15 @@ async def create_job(body: JobIn, request: Request, st: ApiState = Depends(state
         learn=body.learn,
         max_route=Route[body.max_route.upper()],
     )
+
+
+# ---- jobs --------------------------------------------------------------------------------------------
+
+
+@v1.post("/jobs", status_code=202, response_model=JobRef, tags=["jobs"])
+async def create_job(body: JobIn, request: Request, st: ApiState = Depends(state)) -> JobRef:
+    """Queue a scrape. Never blocks on scraping: poll GET /v1/jobs/{id} or pass webhook_url."""
+    req = to_request(body)
     key = getattr(request.state, "api_key_id", None)
     job = await submit_job(
         st.sessions, req, webhook_url=str(body.webhook_url) if body.webhook_url else None, api_key_id=key
@@ -341,6 +358,118 @@ async def patch_site(domain: str, body: SitePatch, st: ApiState = Depends(state)
     return SiteOut(domain=domain, profile=p.model_dump(mode="json"))
 
 
+# ---- schedules ---------------------------------------------------------------------------------------
+
+
+def _schedule_out(sc: Schedule, jobs: list[Job] | None = None) -> ScheduleOut:
+    return ScheduleOut(
+        id=sc.id,
+        name=sc.name,
+        cron=sc.cron,
+        enabled=sc.enabled,
+        request=sc.request,
+        webhook_url=sc.webhook_url,
+        next_run_at=sc.next_run_at,
+        last_run_at=sc.last_run_at,
+        last_job_id=str(sc.last_job_id) if sc.last_job_id else None,
+        runs=sc.runs or 0,
+        created_at=sc.created_at,
+        recent_jobs=[JobRef(id=str(j.id), status=j.status, domain=j.domain, route=j.route) for j in jobs or []],
+    )
+
+
+def _check_cron(expr: str) -> None:
+    if not scheduler.valid_cron(expr):
+        raise HTTPException(422, f"invalid cron expression {expr!r} (5 fields, UTC, or @hourly/@daily/...)")
+
+
+def _job_fields(body: JobIn) -> tuple[dict[str, Any], str | None]:
+    req = to_request(body)
+    return req.model_dump(mode="json", exclude_none=True, by_alias=True), (
+        str(body.webhook_url) if body.webhook_url else None
+    )
+
+
+@v1.post("/schedules", status_code=201, response_model=ScheduleOut, tags=["schedules"])
+async def create_schedule(body: ScheduleIn, request: Request, st: ApiState = Depends(state)) -> ScheduleOut:
+    """Re-run a job on a cron expression (UTC). Each run is a normal job (webhook included)."""
+    _check_cron(body.cron)
+    req, hook = _job_fields(body.job)
+    async with st.sessions() as s, s.begin():
+        if await s.scalar(select(Schedule.id).where(Schedule.name == body.name)):
+            raise HTTPException(409, f"schedule {body.name!r} exists")
+        sc = Schedule(
+            name=body.name,
+            cron=body.cron,
+            request=req,
+            webhook_url=hook,
+            enabled=body.enabled,
+            api_key_id=getattr(request.state, "api_key_id", None),
+            next_run_at=scheduler.next_run(body.cron, utcnow()),
+            runs=0,
+        )
+        s.add(sc)
+        await s.flush()
+        await s.refresh(sc)
+    return _schedule_out(sc)
+
+
+@v1.get("/schedules", response_model=list[ScheduleOut], tags=["schedules"])
+async def list_schedules(st: ApiState = Depends(state)) -> list[ScheduleOut]:
+    async with st.sessions() as s:
+        rows = (await s.scalars(select(Schedule).order_by(Schedule.name))).all()
+    return [_schedule_out(r) for r in rows]
+
+
+async def _get_schedule(s: Any, schedule_id: int) -> Schedule:
+    sc: Schedule | None = await s.get(Schedule, schedule_id)
+    if sc is None:
+        raise HTTPException(404, "schedule not found")
+    return sc
+
+
+@v1.get("/schedules/{schedule_id}", response_model=ScheduleOut, tags=["schedules"])
+async def get_schedule(schedule_id: int, st: ApiState = Depends(state)) -> ScheduleOut:
+    async with st.sessions() as s:
+        sc = await _get_schedule(s, schedule_id)
+        q = select(Job).where(Job.schedule_id == schedule_id).order_by(Job.created_at.desc()).limit(20)
+        jobs = list((await s.scalars(q)).all())
+    return _schedule_out(sc, jobs)
+
+
+@v1.patch("/schedules/{schedule_id}", response_model=ScheduleOut, tags=["schedules"])
+async def patch_schedule(schedule_id: int, body: SchedulePatch, st: ApiState = Depends(state)) -> ScheduleOut:
+    async with st.sessions() as s, s.begin():
+        sc = await _get_schedule(s, schedule_id)
+        if body.cron is not None:
+            _check_cron(body.cron)
+            sc.cron = body.cron
+            sc.next_run_at = scheduler.next_run(body.cron, utcnow())
+        if body.job is not None:
+            sc.request, sc.webhook_url = _job_fields(body.job)
+        if body.enabled is not None:
+            if body.enabled and not sc.enabled:
+                sc.next_run_at = scheduler.next_run(sc.cron, utcnow())  # don't fire a backlog on resume
+            sc.enabled = body.enabled
+    return _schedule_out(sc)
+
+
+@v1.delete("/schedules/{schedule_id}", status_code=204, tags=["schedules"])
+async def delete_schedule(schedule_id: int, st: ApiState = Depends(state)) -> Response:
+    async with st.sessions() as s, s.begin():
+        await s.delete(await _get_schedule(s, schedule_id))
+    return Response(status_code=204)
+
+
+@v1.post("/schedules/{schedule_id}/run", status_code=202, response_model=JobRef, tags=["schedules"])
+async def run_schedule_now(schedule_id: int, st: ApiState = Depends(state)) -> JobRef:
+    """Submit one run now (the regular cadence is unchanged)."""
+    async with st.sessions() as s, s.begin():
+        jid = await scheduler.submit_schedule(s, await _get_schedule(s, schedule_id), utcnow())
+    await st.enqueue(jid)
+    return JobRef(id=str(jid), status="queued")
+
+
 # ---- app ---------------------------------------------------------------------------------------------
 
 
@@ -361,6 +490,22 @@ async def health(request: Request, response: Response) -> dict[str, Any]:
     ok = all(v == "ok" for v in checks.values())
     response.status_code = 200 if ok else 503
     return {"status": "ok" if ok else "degraded", "version": __version__, **checks}
+
+
+_UI = Path(__file__).parent / "static" / "ui.html"
+
+
+async def ui() -> Response:
+    """Minimal web UI (static page; it calls the API with the key you paste, kept in localStorage)."""
+    return Response(_UI.read_bytes(), media_type="text/html; charset=utf-8")
+
+
+async def metrics(request: Request) -> Response:
+    """Prometheus text format. Unauthenticated like /health: bind the API to localhost or a private network."""
+    from carstat.ops.metrics import CONTENT_TYPE, render
+
+    st: ApiState = request.app.state.carstat
+    return Response(await render(st.sessions, st.redis), media_type=CONTENT_TYPE)
 
 
 def create_app(api_state: ApiState | None = None, settings: Settings | None = None) -> FastAPI:
@@ -406,5 +551,8 @@ def create_app(api_state: ApiState | None = None, settings: Settings | None = No
         return resp
 
     app.add_api_route("/health", health, methods=["GET"], tags=["ops"])
+    app.add_api_route("/ui", ui, methods=["GET"], include_in_schema=False)
+    app.add_api_route("/", lambda: RedirectResponse("/ui"), methods=["GET"], include_in_schema=False)
+    app.add_api_route("/metrics", metrics, methods=["GET"], tags=["ops"], include_in_schema=False)
     app.include_router(v1)
     return app

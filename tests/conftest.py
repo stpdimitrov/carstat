@@ -47,7 +47,10 @@ async def sessions(pg_url):
     engine = make_engine(pg_url)
     async with engine.begin() as c:
         await c.execute(
-            text("TRUNCATE record_history, records, raw_responses, jobs, sites, api_keys RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE record_history, records, raw_responses, jobs, sites, api_keys, schedules"
+                " RESTART IDENTITY CASCADE"
+            )
         )
     yield make_sessionmaker(engine)
     await engine.dispose()

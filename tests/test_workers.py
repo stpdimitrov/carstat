@@ -247,3 +247,31 @@ async def test_caller_ceiling_ends_on_light_pool(sessions, redis, hooks):
     j = await submit_job(sessions, FetchRequest(url="https://shop.example/p/1", max_route=Route.HTTP))
     assert await tasks._run(st, str(j.id), "light", None) == "needs_human"
     assert q.jobs == [] and ad[Route.BROWSER].calls == 0
+
+
+async def test_finished_job_goes_through_alerts(sessions, redis, hooks):
+    st, _, _ = state(sessions, redis, http=[Outcome.BLOCKED], stealth=[Outcome.BLOCKED])
+    seen = []
+
+    class Rec:
+        enabled = True
+
+        async def check_job(self, job, profile):
+            seen.append((job["status"], job["domain"], profile.failure_count if profile else None))
+            return []
+
+    st.alerter = Rec()  # type: ignore[assignment]
+    jid = await job(sessions)
+    await tasks._run(st, jid, "light", None)  # escalates to stealth: not finished, no alert
+    assert seen == []
+    assert await tasks._run(st, jid, "browser", Route.STEALTH) == "needs_human"
+    assert seen == [("needs_human", "shop.example", 1)]
+
+
+def test_scheduler_cron_runs_on_light_pool_only():
+    from carstat.workers.settings import worker_settings
+
+    light, browser = worker_settings("light", Settings()), worker_settings("browser", Settings())
+    assert [c.name for c in light.cron_jobs] == ["cron:scheduler_tick"]
+    assert not hasattr(browser, "cron_jobs")
+    assert not hasattr(worker_settings("light", Settings(scheduler_enabled=False)), "cron_jobs")
