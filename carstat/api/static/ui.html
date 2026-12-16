@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Carstat</title>
+<style>
+  :root { --bg:#fafafa; --fg:#1d1d1f; --muted:#6e6e73; --line:#e3e3e8; --acc:#2456d6; --ok:#1a7f37; --warn:#b35900; --bad:#c62828; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151517; --fg:#ececf0; --muted:#9a9aa2; --line:#2c2c31; --acc:#7aa2ff; --ok:#4ac26b; --warn:#f0a050; --bad:#ff6b6b; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; gap:16px; align-items:center; padding:12px 20px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  nav button { background:none; border:0; color:var(--muted); padding:6px 10px; border-radius:6px; cursor:pointer; font:inherit; }
+  nav button.on { color:var(--fg); background:var(--line); }
+  #key { margin-left:auto; display:flex; gap:6px; align-items:center; color:var(--muted); }
+  main { padding:16px 20px; max-width:1200px; }
+  input, select, textarea { font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  button.b { font:inherit; border:1px solid var(--acc); color:var(--acc); background:transparent; border-radius:6px; padding:6px 12px; cursor:pointer; }
+  button.b:hover { background:var(--acc); color:var(--bg); }
+  form.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:14px; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  tr.click { cursor:pointer; } tr.click:hover { background:var(--line); }
+  .s-done { color:var(--ok); } .s-no_data, .s-queued, .s-running { color:var(--warn); } .s-needs_human, .s-error { color:var(--bad); }
+  pre { background:var(--line); padding:10px; border-radius:6px; overflow:auto; max-height:420px; font-size:12px; }
+  .muted { color:var(--muted); } .err { color:var(--bad); margin:8px 0; }
+  code { font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Carstat</h1>
+  <nav id="tabs"></nav>
+  <span id="key">API key <input id="k" type="password" size="22" placeholder="cst_..."><span id="health" class="muted"></span></span>
+</header>
+<main id="view"></main>
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const keyInput = $("#k");
+keyInput.value = localStorage.getItem("carstat_key") || "";
+keyInput.onchange = () => { localStorage.setItem("carstat_key", keyInput.value.trim()); show(current); };
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { "X-API-Key": keyInput.value.trim(), "content-type": "application/json", ...(opts.headers || {}) } });
+  if (r.status === 204) return null;
+  const ct = r.headers.get("content-type") || "";
+  const body = ct.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) throw new Error(`${r.status}: ${typeof body === "string" ? body : JSON.stringify(body.detail ?? body)}`);
+  return body;
+}
+const ago = (t) => { if (!t) return ""; const s = (Date.now() - new Date(t)) / 1000; return s < 60 ? `${s | 0}s ago` : s < 3600 ? `${(s / 60) | 0}m ago` : s < 86400 ? `${(s / 3600) | 0}h ago` : new Date(t).toLocaleString(); };
+const status = (s) => `<span class="s-${esc(s)}">${esc(s)}</span>`;
+const fail = (e) => {
+  const m = String(e.message || e);
+  return `<div class="err">${esc(m)}${m.startsWith("401") ? " · paste an API key above (create one: carstat apikey create ui)" : ""}</div>`;
+};
+const formJSON = (f) => Object.fromEntries([...new FormData(f)].filter(([, v]) => v !== ""));
+
+const views = {
+  async Jobs(el) {
+    el.innerHTML = `<form class="row" id="nj">
+      <input name="target" placeholder="URL or free-text query" size="48" required>
+      <input name="site" placeholder="site (optional)" size="16">
+      <input name="schema" placeholder="schema (auto)" size="12">
+      <select name="max_route">${["stealth","browser","http","learn","catalog"].map((r) => `<option>${r}</option>`).join("")}</select>
+      <button class="b">Queue job</button></form><div id="out"></div><div id="list"></div>`;
+    $("#nj").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const f = formJSON(ev.target), body = { max_route: f.max_route };
+      if (/^https?:\/\//.test(f.target)) body.url = f.target; else body.query = f.target;
+      if (f.site) body.site = f.site; if (f.schema) body.schema = f.schema;
+      try { const j = await api("/v1/jobs", { method: "POST", body: JSON.stringify(body) }); $("#out").innerHTML = `<p class="muted">queued ${esc(j.id)}</p>`; list(); }
+      catch (e) { $("#out").innerHTML = fail(e); }
+    };
+    const list = async () => {
+      try {
+        const jobs = await api("/v1/jobs?limit=100");
+        $("#list").innerHTML = `<table><tr><th>job</th><th>status</th><th>site</th><th>route</th></tr>${jobs.map((j) =>
+          `<tr class="click" data-id="${esc(j.id)}"><td><code>${esc(j.id.slice(0, 8))}</code></td><td>${status(j.status)}</td><td>${esc(j.domain || j.site || "")}</td><td>${esc(j.route || "")}</td></tr>`).join("")}</table><div id="detail"></div>`;
+        el.querySelectorAll("tr.click").forEach((tr) => tr.onclick = async () => {
+          const d = await api(`/v1/jobs/${tr.dataset.id}?records=20`);
+          $("#detail").innerHTML = `<h3>Job ${esc(d.id)}</h3><pre>${esc(JSON.stringify(d, null, 2))}</pre>`;
+        });
+      } catch (e) { $("#list").innerHTML = fail(e); }
+    };
+    await list();
+    return setInterval(list, 5000);
+  },
+
+  async Records(el) {
+    el.innerHTML = `<form class="row" id="rf">
+      <input name="schema" placeholder="schema" size="12"><input name="source" placeholder="source/site" size="18">
+      <input name="where" placeholder='where JSON, e.g. {"currency":"EUR"}' size="32">
+      <button class="b">Filter</button> <button class="b" type="button" id="csv">Export CSV</button> <button class="b" type="button" id="json">Export JSON</button></form><div id="list"></div>`;
+    const qs = () => new URLSearchParams(formJSON($("#rf"))).toString();
+    const load = async (cursor) => {
+      try {
+        const p = await api(`/v1/records?limit=50&${qs()}${cursor ? `&cursor=${cursor}` : ""}`);
+        const rows = p.items.map((r) => `<tr><td>${r.id}</td><td>${esc(r.schema)}</td><td>${esc(r.source)}</td><td>${r.valid ? "" : '<span class="s-error">invalid</span>'}</td><td><code>${esc(JSON.stringify(r.data).slice(0, 160))}</code></td><td class="muted">${ago(r.last_seen)}</td></tr>`).join("");
+        $("#list").innerHTML = `<table><tr><th>id</th><th>schema</th><th>source</th><th></th><th>data</th><th>seen</th></tr>${rows}</table>${p.next_cursor ? `<p><button class="b" id="more">Next page</button></p>` : ""}`;
+        if (p.next_cursor) $("#more").onclick = () => load(p.next_cursor);
+      } catch (e) { $("#list").innerHTML = fail(e); }
+    };
+    const download = async (fmt) => {
+      const r = await fetch(`/v1/records/export?format=${fmt}&${qs()}`, { headers: { "X-API-Key": keyInput.value.trim() } });
+      if (!r.ok) { $("#list").insertAdjacentHTML("afterbegin", fail(new Error(r.status))); return; }
+      const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(await r.blob()), download: `records.${fmt}` });
+      a.click(); URL.revokeObjectURL(a.href);
+    };
+    $("#rf").onsubmit = (ev) => { ev.preventDefault(); load(); };
+    $("#csv").onclick = () => download("csv"); $("#json").onclick = () => download("json");
+    await load();
+  },
+
+  async Sites(el) {
+    try {
+      const sites = await api("/v1/sites");
+      el.innerHTML = `<p class="muted">What the router learned per site. Click a row to override.</p><table><tr><th>site</th><th>winning route</th><th>stealth</th><th>failures in a row</th><th>last block</th><th>updated</th></tr>${sites.map((s) => {
+        const p = s.profile || {};
+        return `<tr class="click" data-d="${esc(s.domain)}"><td>${esc(s.domain)}</td><td>${esc(["", "catalog", "learn", "http", "browser", "stealth"][p.winning_route] || "-")}</td><td>${p.needs_stealth ? "yes" : ""}</td><td>${p.failure_count || ""}</td><td class="muted">${esc(p.last_block_reason || "")}</td><td class="muted">${ago(s.updated_at)}</td></tr>`;
+      }).join("")}</table><div id="edit"></div>`;
+      el.querySelectorAll("tr.click").forEach((tr) => tr.onclick = () => {
+        const d = tr.dataset.d;
+        $("#edit").innerHTML = `<h3>${esc(d)}</h3><form class="row" id="sp">
+          <select name="winning_route"><option value="">(keep route)</option>${["http","browser","stealth"].map((r) => `<option>${r}</option>`).join("")}</select>
+          <input name="rate_per_min" type="number" min="1" placeholder="rate/min"><input name="max_concurrency" type="number" min="1" placeholder="concurrency">
+          <button class="b">Save</button> <button class="b" type="button" id="reset">Forget site</button></form><div id="sout"></div>`;
+        const patch = async (body) => {
+          try { await api(`/v1/sites/${encodeURIComponent(d)}`, { method: "PATCH", body: JSON.stringify(body) }); show("Sites"); }
+          catch (e) { $("#sout").innerHTML = fail(e); }
+        };
+        $("#sp").onsubmit = (ev) => { ev.preventDefault(); const f = formJSON(ev.target);
+          for (const k of ["rate_per_min", "max_concurrency"]) if (f[k]) f[k] = Number(f[k]); patch(f); };
+        $("#reset").onclick = () => patch({ reset: true });
+      });
+    } catch (e) { el.innerHTML = fail(e); }
+  },
+
+  async Schedules(el) {
+    el.innerHTML = `<form class="row" id="ns">
+      <input name="name" placeholder="name" size="14" required><input name="cron" placeholder="cron (UTC), e.g. 0 */6 * * *" size="22" required>
+      <input name="target" placeholder="URL or query" size="36" required><input name="site" placeholder="site (optional)" size="14">
+      <button class="b">Add schedule</button></form><div id="out"></div><div id="list"></div>`;
+    $("#ns").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const f = formJSON(ev.target), job = /^https?:\/\//.test(f.target) ? { url: f.target } : { query: f.target };
+      if (f.site) job.site = f.site;
+      try { await api("/v1/schedules", { method: "POST", body: JSON.stringify({ name: f.name, cron: f.cron, job }) }); show("Schedules"); }
+      catch (e) { $("#out").innerHTML = fail(e); }
+    };
+    try {
+      const rows = await api("/v1/schedules");
+      $("#list").innerHTML = `<table><tr><th>name</th><th>cron</th><th>target</th><th>next run</th><th>runs</th><th></th></tr>${rows.map((s) =>
+        `<tr><td>${esc(s.name)}</td><td><code>${esc(s.cron)}</code></td><td>${esc(s.request.url || s.request.query)}</td><td class="muted">${s.enabled ? new Date(s.next_run_at).toLocaleString() : "paused"}</td><td>${s.runs}</td>
+        <td><button class="b" data-a="run" data-id="${s.id}">Run now</button> <button class="b" data-a="toggle" data-on="${s.enabled}" data-id="${s.id}">${s.enabled ? "Pause" : "Resume"}</button> <button class="b" data-a="del" data-id="${s.id}">Delete</button></td></tr>`).join("")}</table>`;
+      el.querySelectorAll("button[data-a]").forEach((b) => b.onclick = async () => {
+        const id = b.dataset.id;
+        try {
+          if (b.dataset.a === "run") await api(`/v1/schedules/${id}/run`, { method: "POST" });
+          if (b.dataset.a === "toggle") await api(`/v1/schedules/${id}`, { method: "PATCH", body: JSON.stringify({ enabled: b.dataset.on !== "true" }) });
+          if (b.dataset.a === "del") await api(`/v1/schedules/${id}`, { method: "DELETE" });
+          show("Schedules");
+        } catch (e) { $("#out").innerHTML = fail(e); }
+      });
+    } catch (e) { $("#list").innerHTML = fail(e); }
+  },
+};
+
+let current = location.hash.slice(1) || "Jobs", timer = null;
+async function show(name) {
+  current = views[name] ? name : "Jobs"; location.hash = current;
+  if (timer) clearInterval(timer);
+  $("#tabs").innerHTML = Object.keys(views).map((v) => `<button class="${v === current ? "on" : ""}">${v}</button>`).join("");
+  $("#tabs").querySelectorAll("button").forEach((b) => b.onclick = () => show(b.textContent));
+  const el = $("#view"); el.innerHTML = '<p class="muted">loading…</p>';
+  timer = (await views[current](el)) || null;
+}
+fetch("/health").then((r) => r.json()).then((h) => $("#health").textContent = ` · ${h.status}`).catch(() => {});
+window.addEventListener("hashchange", () => { if (location.hash.slice(1) !== current) show(location.hash.slice(1)); });
+show(current);
+</script>
+</body>
+</html>

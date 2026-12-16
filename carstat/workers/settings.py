@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from arq import func
+from arq import cron, func
 from arq.connections import RedisSettings
 
 from carstat.config import Settings, get_settings
-from carstat.workers.tasks import QUEUES, run_browser, run_light, shutdown, startup
+from carstat.workers.tasks import QUEUES, run_browser, run_light, scheduler_tick, shutdown, startup
 
 
 def worker_settings(pool: str, settings: Settings | None = None) -> type:
@@ -27,4 +27,6 @@ def worker_settings(pool: str, settings: Settings | None = None) -> type:
         "keep_result": 3600,
         "health_check_key": f"carstat:health:{pool}",
     }
+    if light and s.scheduler_enabled:  # one tick per minute across all light workers (unique cron job)
+        attrs["cron_jobs"] = [cron(scheduler_tick, second=0, unique=True, run_at_startup=True, timeout=60)]
     return type(f"{pool.title()}WorkerSettings", (), attrs)

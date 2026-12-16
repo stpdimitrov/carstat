@@ -51,6 +51,27 @@ class Settings(BaseSettings):
     webhook_timeout_s: float = 10
     # Router
     reprobe_after_days: int = 7
+    # Logs
+    log_level: str = "WARNING"  # CLI default; api/worker commands use INFO
+    log_json: bool = True
+    # Scheduler: the light worker checks due schedules every minute
+    scheduler_enabled: bool = True
+    scheduler_batch: int = 100
+    # Alerts: needs_human jobs and per-site failure streaks -> webhook (Slack-compatible) and/or email
+    alert_webhook_url: str | None = None
+    alert_email_to: str | None = None  # comma-separated
+    alert_email_from: str = "carstat@localhost"
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_starttls: bool = True
+    alert_failure_streak: int = 3  # consecutive failed jobs on one site
+    alert_cooldown_s: int = 3600  # one alert per site+kind per cooldown
+    # Browser sessions (cuts Cloudflare latency): warm browsers per site, persistent profiles
+    browser_sessions: bool = True
+    browser_max_sessions: int = 4  # per worker process, least recently used closes first
+    browser_session_idle_s: int = 600
 
     @property
     def reprobe_after(self) -> timedelta:

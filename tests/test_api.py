@@ -146,3 +146,49 @@ async def test_sites_list_get_and_override(api, sessions):
 async def test_auth_can_be_disabled_for_local_use(api):
     api.state.settings.auth_required = False
     assert (await api.get("/v1/jobs", headers={"X-API-Key": ""})).status_code == 200
+
+
+async def test_schedules_crud_and_run_now(api):
+    body = {"name": "hourly-lamps", "cron": "0 * * * *", "job": {"url": "https://shop.example/lamps"}}
+    r = await api.post("/v1/schedules", json=body)
+    assert r.status_code == 201, r.text
+    sc = r.json()
+    assert sc["request"]["url"] == "https://shop.example/lamps" and sc["enabled"] and sc["runs"] == 0
+    assert (await api.post("/v1/schedules", json=body)).status_code == 409
+    assert (await api.post("/v1/schedules", json={**body, "name": "x", "cron": "often"})).status_code == 422
+    assert (
+        await api.post(
+            "/v1/schedules", json={**body, "name": "y", "job": {"url": "https://a.example", "schema": "nope"}}
+        )
+    ).status_code == 422
+
+    run = (await api.post(f"/v1/schedules/{sc['id']}/run")).json()
+    assert api.queued == [run["id"]]
+    got = (await api.get(f"/v1/schedules/{sc['id']}")).json()
+    assert got["runs"] == 1 and [j["id"] for j in got["recent_jobs"]] == [run["id"]]
+
+    p = (await api.patch(f"/v1/schedules/{sc['id']}", json={"enabled": False, "cron": "*/30 * * * *"})).json()
+    assert not p["enabled"] and p["cron"] == "*/30 * * * *"
+    assert [s["name"] for s in (await api.get("/v1/schedules")).json()] == ["hourly-lamps"]
+    assert (await api.delete(f"/v1/schedules/{sc['id']}")).status_code == 204
+    assert (await api.get(f"/v1/schedules/{sc['id']}")).status_code == 404
+
+
+async def test_metrics(api, sessions):
+    await scrape(sessions, "https://shop.example/p/1", {"name": "Lamp", "price": "25 EUR"})
+    await api.post("/v1/jobs", json={"url": "https://shop.example/p/2"})
+    r = await api.get("/metrics", headers={"X-API-Key": ""})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    t = r.text
+    assert 'carstat_jobs_total{queue="",status="queued"} 1.0' in t
+    assert 'carstat_route_attempts_24h{outcome="ok",route="http"} 1.0' in t
+    assert 'carstat_site_success_ratio_24h{site="shop.example"} 1.0' in t
+    assert 'carstat_job_seconds_24h{quantile="0.95",route="http"}' in t
+    assert 'carstat_records{schema="generic",valid="true"} 1.0' in t
+    assert 'carstat_queue_depth{queue="light"} 0.0' in t
+
+
+async def test_ui_is_served(api):
+    r = await api.get("/ui", headers={"X-API-Key": ""})
+    assert r.status_code == 200 and "<title>Carstat</title>" in r.text
+    assert (await api.get("/", headers={"X-API-Key": ""}, follow_redirects=False)).headers["location"] == "/ui"

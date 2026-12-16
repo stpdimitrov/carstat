@@ -98,3 +98,35 @@ class SitePatch(BaseModel):
     rate_per_min: int | None = Field(default=None, ge=1, le=6000)
     max_concurrency: int | None = Field(default=None, ge=1, le=100)
     reset: bool = Field(default=False, description="forget everything learned about the site")
+
+
+class ScheduleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    cron: str = Field(description='cron expression in UTC, e.g. "0 */6 * * *" or "@daily"')
+    job: JobIn
+    enabled: bool = True
+
+
+class SchedulePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cron: str | None = None
+    job: JobIn | None = None
+    enabled: bool | None = None
+
+
+class ScheduleOut(BaseModel):
+    id: int
+    name: str
+    cron: str
+    enabled: bool
+    request: dict[str, Any]
+    webhook_url: str | None
+    next_run_at: datetime
+    last_run_at: datetime | None
+    last_job_id: str | None
+    runs: int
+    created_at: datetime
+    recent_jobs: list[JobRef] = Field(default_factory=list)

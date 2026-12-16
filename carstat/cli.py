@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -39,15 +38,10 @@ def _kv(pairs: tuple[str, ...], what: str) -> dict[str, str]:
 @click.option("-v", "--verbose", is_flag=True)
 def main(verbose: bool) -> None:
     """Carstat: one router over api-anything and Scrapling."""
-    logging.basicConfig(
-        level=logging.INFO if verbose else logging.WARNING,
-        format='{"ts":"%(asctime)s","lvl":"%(levelname)s","log":"%(name)s","msg":"%(message)s"}',
-        stream=sys.stderr,
-    )
-    if not verbose:
-        from scrapling.core.utils import log as scrapling_log  # type: ignore[attr-defined]  # resets to INFO on import
+    from carstat.ops.logs import setup_logging
 
-        scrapling_log.setLevel(logging.ERROR)
+    s = get_settings()
+    setup_logging("INFO" if verbose else s.log_level, json_logs=s.log_json)
 
 
 @main.command()
@@ -178,6 +172,11 @@ def renormalize(raw_id: int) -> None:
     click.echo(json.dumps(asyncio.run(go())))
 
 
+def _service_level() -> str:
+    lvl = get_settings().log_level
+    return "INFO" if lvl == "WARNING" else lvl  # services log job lifecycle at INFO by default
+
+
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8000, show_default=True)
@@ -186,7 +185,10 @@ def api(host: str, port: int, reload: bool) -> None:
     """Run the HTTP API (docs at /docs). Needs Postgres + Redis."""
     import uvicorn
 
-    uvicorn.run("carstat.api.main:create_app", factory=True, host=host, port=port, reload=reload)
+    from carstat.ops.logs import setup_logging
+
+    setup_logging(_service_level())
+    uvicorn.run("carstat.api.main:create_app", factory=True, host=host, port=port, reload=reload, log_config=None)
 
 
 @main.command()
@@ -195,8 +197,10 @@ def worker(pool: str) -> None:
     """Run a worker pool: light (catalog/learn/HTTP) or browser (browser/stealth)."""
     from arq import run_worker
 
+    from carstat.ops.logs import setup_logging
     from carstat.workers.settings import worker_settings
 
+    setup_logging(_service_level())
     run_worker(worker_settings(pool))
 
 
