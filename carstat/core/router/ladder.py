@@ -68,7 +68,7 @@ class Router:
 
         attempts: list[Attempt] = []
         tried: set[Route] = set()
-        blocked = bool(profile and profile.needs_stealth)
+        blocked = bool(profile and profile.needs_stealth) or req.start_route == Route.STEALTH
         block_reason: str | None = None
         winner: tuple[Route, AdapterResult] | None = None
         last_res: AdapterResult | None = None
@@ -76,12 +76,16 @@ class Router:
 
         # Phase 1: from the start rung upward. Phase 2 (only when we started from memory and it all
         # failed): the cheaper rungs we skipped, once - the site may have dropped its protection.
-        phases: list[tuple[Route, Route]] = [(start, req.max_route)]
+        # Rungs above req.pool_max are not run here: the result says which rung to continue from
+        # (status ESCALATE + next_route), so a light worker can hand the job to the browser pool.
+        # Rungs above req.max_route (the caller's ceiling) never run: the ladder ends there.
+        phases: list[tuple[Route, Route]] = [(start, Route.STEALTH)]
         if start > Route.CATALOG and req.start_route is None:
             phases.append((Route.CATALOG, Route(start - 1)))
+        capped: Route | None = None
 
         for first, last in phases:
-            if winner:
+            if winner or capped:
                 break
             route: Route | None = first
             while route is not None:
@@ -95,9 +99,6 @@ class Router:
                 if route == Route.STEALTH and not blocked:
                     attempts.append(Attempt(route=route, outcome=Outcome.SKIPPED, detail="no block detected"))
                     break
-                if route == Route.STEALTH and req.max_route < Route.STEALTH:
-                    attempts.append(Attempt(route=route, outcome=Outcome.SKIPPED, detail="above max_route"))
-                    break
                 if adapter is None:
                     attempts.append(Attempt(route=route, outcome=Outcome.SKIPPED, detail="adapter disabled"))
                     route = nxt
@@ -107,6 +108,14 @@ class Router:
                     attempts.append(Attempt(route=route, outcome=Outcome.SKIPPED, detail=reason))
                     route = nxt
                     continue
+
+                if route > req.max_route:
+                    attempts.append(Attempt(route=route, outcome=Outcome.SKIPPED, detail="above max_route"))
+                    break
+                if req.pool_max is not None and route > req.pool_max:
+                    capped = route
+                    attempts.append(Attempt(route=route, outcome=Outcome.SKIPPED, detail="above pool: escalate"))
+                    break
 
                 t0 = time.monotonic()
                 try:
@@ -180,6 +189,16 @@ class Router:
                 | ({"content_type": res.content_type} if res.content_type else {}),
                 raw_size=len(res.raw) if res.raw else None,
                 raw=res.raw,
+            )
+
+        if capped is not None:
+            # Not a failure: the job continues on a pool allowed to run `capped`. Profile untouched.
+            return FetchResult(
+                status=JobStatus.ESCALATE,
+                domain=key,
+                attempts=attempts,
+                next_route=capped,
+                meta={"block_reason": block_reason} if block_reason else {},
             )
 
         if profile is not None:

@@ -51,3 +51,20 @@ async def sessions(pg_url):
         )
     yield make_sessionmaker(engine)
     await engine.dispose()
+
+
+# ---- Redis (set CARSTAT_TEST_REDIS_URL; CI provides a service container) --------------------------
+REDIS_URL = os.environ.get("CARSTAT_TEST_REDIS_URL")
+
+
+@pytest_asyncio.fixture
+async def redis():
+    if not REDIS_URL:
+        pytest.skip("CARSTAT_TEST_REDIS_URL not set")
+    from redis.asyncio import Redis
+
+    r = Redis.from_url(REDIS_URL)
+    await r.flushdb()
+    yield r
+    await r.flushdb()
+    await r.aclose()

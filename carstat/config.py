@@ -29,6 +29,26 @@ class Settings(BaseSettings):
     llm_extraction: bool = False  # pluggable LLM extractor, off by default
     # Extra schema/site-mapping plugin modules, comma-separated (read by normalize.registry at load)
     plugins: str = ""
+    # Queue / workers (Redis + arq)
+    redis_url: str = "redis://localhost:6379/0"
+    light_max_jobs: int = 20  # concurrent jobs per light worker process
+    browser_max_jobs: int = 2  # browsers are memory heavy
+    light_job_timeout_s: int = 180
+    browser_job_timeout_s: int = 420
+    max_tries: int = 3  # per pool; retries use exponential backoff + jitter
+    # Per-domain politeness (token bucket + concurrency cap in Redis); site profile can override
+    light_rate_per_min: int = 30
+    light_concurrency: int = 4
+    browser_rate_per_min: int = 10
+    browser_concurrency: int = 1
+    stealth_rate_per_min: int = 4
+    limiter_max_wait_s: float = 60  # wait this long for a slot, then defer the job
+    # Discovery
+    discovery_max_sites: int = 5
+    # API
+    auth_required: bool = True
+    default_key_rate_per_min: int = 60
+    webhook_timeout_s: float = 10
     # Router
     reprobe_after_days: int = 7
 

@@ -57,7 +57,9 @@ class FetchRequest(BaseModel):
     selectors: dict[str, str] = Field(default_factory=dict)  # name -> css, for HTML routes
     wait_selector: str | None = None
     start_route: Route | None = None  # force a start rung (debug)
-    max_route: Route = Route.STEALTH
+    max_route: Route = Route.STEALTH  # caller's ceiling: rungs above it never run for this request
+    # Set by the worker pool, never stored: rungs above it escalate to a heavier pool (ESCALATE + next_route).
+    pool_max: Route | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def _one_target(self) -> FetchRequest:
@@ -107,6 +109,7 @@ class JobStatus(StrEnum):
     DONE = "done"
     NO_DATA = "no_data"  # every applicable route ran fine but returned nothing
     NEEDS_HUMAN = "needs_human"  # blocked or failed everywhere: hand off to a person
+    ESCALATE = "escalate"  # stopped at max_route; continue from next_route on a heavier pool
 
 
 class FetchResult(BaseModel):
@@ -118,3 +121,4 @@ class FetchResult(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
     raw_size: int | None = None
     raw: bytes | None = Field(default=None, exclude=True)
+    next_route: Route | None = None  # set with ESCALATE

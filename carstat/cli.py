@@ -178,6 +178,97 @@ def renormalize(raw_id: int) -> None:
     click.echo(json.dumps(asyncio.run(go())))
 
 
+@main.command()
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", default=8000, show_default=True)
+@click.option("--reload", is_flag=True)
+def api(host: str, port: int, reload: bool) -> None:
+    """Run the HTTP API (docs at /docs). Needs Postgres + Redis."""
+    import uvicorn
+
+    uvicorn.run("carstat.api.main:create_app", factory=True, host=host, port=port, reload=reload)
+
+
+@main.command()
+@click.argument("pool", type=click.Choice(["light", "browser"]))
+def worker(pool: str) -> None:
+    """Run a worker pool: light (catalog/learn/HTTP) or browser (browser/stealth)."""
+    from arq import run_worker
+
+    from carstat.workers.settings import worker_settings
+
+    run_worker(worker_settings(pool))
+
+
+@main.group()
+def apikey() -> None:
+    """Manage API keys."""
+
+
+def _sessions_run(fn: Any) -> Any:
+    from carstat.storage.db import make_engine, make_sessionmaker
+
+    async def go() -> Any:
+        engine = make_engine(get_settings().database_url)
+        try:
+            return await fn(make_sessionmaker(engine))
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(go())
+
+
+@apikey.command("create")
+@click.argument("name")
+@click.option("--rate", default=None, type=int, help="requests per minute (default from settings)")
+def apikey_create(name: str, rate: int | None) -> None:
+    """Create a key. It is printed once; only its hash is stored."""
+    from carstat.api.auth import create_key
+
+    row, key = _sessions_run(lambda ss: create_key(ss, name, rate or get_settings().default_key_rate_per_min))
+    click.echo(json.dumps({"id": row.id, "name": name, "rate_per_min": row.rate_limit_per_min, "key": key}))
+
+
+@apikey.command("list")
+def apikey_list() -> None:
+    from sqlalchemy import select
+
+    from carstat.storage.models import ApiKey
+
+    async def q(ss: Any) -> list[dict[str, Any]]:
+        async with ss() as s:
+            return [
+                {
+                    "id": k.id,
+                    "name": k.name,
+                    "active": k.active,
+                    "rate_per_min": k.rate_limit_per_min,
+                    "last_used_at": k.last_used_at,
+                }
+                for k in (await s.scalars(select(ApiKey).order_by(ApiKey.id))).all()
+            ]
+
+    click.echo(json.dumps(_sessions_run(q), indent=2, default=str))
+
+
+@apikey.command("revoke")
+@click.argument("key_id", type=int)
+def apikey_revoke(key_id: int) -> None:
+    from carstat.storage.models import ApiKey
+
+    async def q(ss: Any) -> bool:
+        async with ss() as s, s.begin():
+            k = await s.get(ApiKey, key_id)
+            if k is None:
+                return False
+            k.active = False
+            return True
+
+    ok = _sessions_run(q)
+    click.echo("revoked" if ok else "not found")
+    sys.exit(0 if ok else 1)
+
+
 def _trim(x: Any, n: int = 5) -> Any:
     if isinstance(x, list):
         return [_trim(i, n) for i in x[:n]] + ([f"... {len(x) - n} more"] if len(x) > n else [])
