@@ -1,0 +1,66 @@
+"""Per-domain route memory. Phase 1: JSON file. Phase 2 replaces it with the Postgres `sites` table."""
+
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+from pydantic import BaseModel, Field
+
+from carstat.core.models import Route
+
+
+class SiteProfile(BaseModel):
+    domain: str
+    winning_route: Route | None = None
+    needs_stealth: bool = False
+    selectors: dict[str, str] = Field(default_factory=dict)
+    apianything: dict[str, Any] | None = None  # {"site": ..., "op": ...} that worked
+    last_success_at: datetime | None = None
+    last_failure_at: datetime | None = None
+    last_probe_at: datetime | None = None  # last run that started from the cheapest rung
+    failure_count: int = 0  # consecutive
+    last_block_reason: str | None = None
+
+
+class ProfileStore(Protocol):
+    def get(self, domain: str) -> SiteProfile | None: ...
+    def put(self, profile: SiteProfile) -> None: ...
+
+
+class MemoryProfileStore:
+    def __init__(self) -> None:
+        self._d: dict[str, SiteProfile] = {}
+
+    def get(self, domain: str) -> SiteProfile | None:
+        p = self._d.get(domain)
+        return p.model_copy(deep=True) if p else None
+
+    def put(self, profile: SiteProfile) -> None:
+        self._d[profile.domain] = profile.model_copy(deep=True)
+
+
+class JsonProfileStore:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+
+    def _load(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {}
+        return dict(json.loads(self.path.read_text() or "{}"))
+
+    def get(self, domain: str) -> SiteProfile | None:
+        raw = self._load().get(domain)
+        return SiteProfile.model_validate(raw) if raw else None
+
+    def put(self, profile: SiteProfile) -> None:
+        with self._lock:
+            data = self._load()
+            data[profile.domain] = profile.model_dump(mode="json")
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
+            tmp.replace(self.path)
