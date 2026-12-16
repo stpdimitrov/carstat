@@ -74,11 +74,13 @@ def fetch(
     full: bool,
 ) -> None:
     """Fetch TARGET (a URL or a free-text query) through the router and print JSON."""
-    is_url = target.startswith(("http://", "https://"))
+    from carstat.discovery.site_search import split_target
+
+    url, guessed_site, query = split_target(target)  # "https://site.com/ blue lamp" = search that site
     req = FetchRequest(
-        url=target if is_url else None,
-        query=None if is_url else target,
-        site=site,
+        url=url,
+        query=query,
+        site=site or guessed_site,
         op=op,
         op_args=_kv(args, "--arg") or None,
         learn=LearnSpec.model_validate_json(learn_json) if learn_json else None,
@@ -92,7 +94,9 @@ def fetch(
     async def go() -> tuple[Any, dict[str, Any] | None]:
         async with build_app(use_db=not no_db) as app:
             if app.sessions is None:
-                return await app.router.fetch(req), None
+                from carstat.discovery import site_search
+
+                return (await site_search.fetch(app.router, req))[0], None
             from carstat.service import run_job
 
             o = await run_job(req, app.router, app.sessions)

@@ -115,6 +115,16 @@ job per candidate site from the api-anything catalog; the parent closes when all
 `webhook_url` gets one POST when the job (or parent) finishes. `CARSTAT_AUTH_REQUIRED=false` turns keys
 off for local use.
 
+## Search a site (site + query)
+
+Send `{"site": "shop.example", "query": "blue lamp"}` (in the UI or CLI, `shop.example blue lamp` or
+`https://shop.example/ blue lamp` works too). Carstat asks api-anything first; if it has nothing, it reads
+the site's home page (through the same http -> browser -> stealth ladder), finds its search box
+(schema.org SearchAction or a GET search form), saves that template on the site profile, and fetches the
+results page. If a site searches only through JavaScript, set the template yourself:
+`PATCH /v1/sites/shop.example {"search_url": "https://shop.example/search?q={query}"}`.
+A `url` with spaces is rejected with a hint. A page the site answers with 404/410 ends as `not_found`.
+
 ## Ops
 
 **Schedules.** `POST /v1/schedules {"name": "lamps", "cron": "0 */6 * * *", "job": {...same body as /v1/jobs}}`.

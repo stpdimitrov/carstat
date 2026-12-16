@@ -60,6 +60,8 @@ class FetchRequest(BaseModel):
     max_route: Route = Route.STEALTH  # caller's ceiling: rungs above it never run for this request
     # Set by the worker pool, never stored: rungs above it escalate to a heavier pool (ESCALATE + next_route).
     pool_max: Route | None = Field(default=None, exclude=True)
+    # Internal, never stored: False = a failed run leaves the site profile untouched (a preliminary pass).
+    record_failure: bool = Field(default=True, exclude=True)
 
     @model_validator(mode="after")
     def _one_target(self) -> FetchRequest:
@@ -109,6 +111,7 @@ class JobStatus(StrEnum):
     DONE = "done"
     NO_DATA = "no_data"  # every applicable route ran fine but returned nothing
     NEEDS_HUMAN = "needs_human"  # blocked or failed everywhere: hand off to a person
+    NOT_FOUND = "not_found"  # the site answered 404/410 for this URL: the page doesn't exist
     ESCALATE = "escalate"  # stopped at max_route; continue from next_route on a heavier pool
 
 

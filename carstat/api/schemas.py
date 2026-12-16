@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from carstat.core.models import LearnSpec, Route
 
@@ -26,6 +26,26 @@ class JobIn(BaseModel):
     learn: LearnSpec | None = None
     max_route: str = Field(default="stealth", description=f"highest rung: {ROUTE_NAMES}")
     webhook_url: AnyHttpUrl | None = None
+
+    @field_validator("site", mode="before")
+    @classmethod
+    def _site_host(cls, v: Any) -> Any:
+        """Accept a pasted URL as the site: keep its host."""
+        if isinstance(v, str) and v.strip().startswith(("http://", "https://")):
+            from urllib.parse import urlsplit
+
+            return (urlsplit(v.strip()).hostname or v).removeprefix("www.")
+        return v.strip().strip("/") if isinstance(v, str) else v
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _no_spaces(cls, v: Any) -> Any:
+        if isinstance(v, str) and any(c.isspace() for c in v.strip()):
+            raise ValueError(
+                "url contains spaces. To search a site send site + query instead, "
+                'e.g. {"site": "example.com", "query": "blue lamp"}'
+            )
+        return v.strip() if isinstance(v, str) else v
 
     @model_validator(mode="after")
     def _check(self) -> JobIn:
@@ -97,7 +117,17 @@ class SitePatch(BaseModel):
     selectors: dict[str, str] | None = None
     rate_per_min: int | None = Field(default=None, ge=1, le=6000)
     max_concurrency: int | None = Field(default=None, ge=1, le=100)
+    search_url: str | None = Field(
+        default=None, description='site search page with "{query}", e.g. https://site.com/search?q={query}'
+    )
     reset: bool = Field(default=False, description="forget everything learned about the site")
+
+    @field_validator("search_url")
+    @classmethod
+    def _template(cls, v: str | None) -> str | None:
+        if v is not None and (not v.startswith(("http://", "https://")) or "{query}" not in v):
+            raise ValueError('search_url must be an http(s) URL containing "{query}"')
+        return v
 
 
 class ScheduleIn(BaseModel):

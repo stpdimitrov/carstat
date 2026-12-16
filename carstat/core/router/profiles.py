@@ -27,6 +27,8 @@ class SiteProfile(BaseModel):
     # Per-domain politeness overrides (None = pool defaults); set via PATCH /v1/sites/{domain}
     rate_per_min: int | None = None
     max_concurrency: int | None = None
+    # site + query without a URL: the site's search page, "{query}" is replaced (found or set via PATCH)
+    search_url: str | None = None
 
 
 class ProfileStore(Protocol):

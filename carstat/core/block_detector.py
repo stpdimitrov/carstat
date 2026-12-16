@@ -69,6 +69,7 @@ _TAGS = re.compile(r"<script\b.*?</script>|<style\b.*?</style>|<[^>]+>", re.I | 
 _WS = re.compile(r"\s+")
 
 MIN_TEXT_CHARS = 200
+NOT_FOUND_REASON = "not found (404/410): check the URL"
 _SCAN_LIMIT = 200_000
 
 
@@ -100,7 +101,11 @@ def detect(
     # redirect), while its DOM is what the page shows now. So for rendered pages a rich DOM with no
     # challenge markers wins over stale status/headers.
     rich_rendered = rendered and text_len >= RENDERED_TRUST_CHARS
-    if h.get("cf-mitigated") == "challenge" and not rich_rendered:
+    # cf-mitigated rides on the challenge response. In a browser, once the challenge is solved the page's
+    # own status follows while the header can stay from the earlier hop. A challenge never answers
+    # 404/410, so a rendered 404/410 with no challenge markers (checked above) means: solved, page missing.
+    solved_in_browser = rendered and status in (404, 410)
+    if h.get("cf-mitigated") == "challenge" and not rich_rendered and not solved_in_browser:
         return Detection(Verdict.BLOCKED, "cloudflare cf-mitigated header")
     if status in BLOCK_STATUSES and not rich_rendered:
         return Detection(Verdict.BLOCKED, BLOCK_STATUSES[status])
@@ -108,7 +113,7 @@ def detect(
         return Detection(Verdict.BLOCKED, "503 from edge")
     if status is not None and status >= 400 and not (rich_rendered and status in BLOCK_STATUSES):
         # 404/410/5xx are real errors, not bot walls: don't escalate to stealth for them.
-        return Detection(Verdict.EMPTY, f"http {status}")
+        return Detection(Verdict.EMPTY, NOT_FOUND_REASON if status in (404, 410) else f"http {status}")
     if text_len < WEAK_THIN_CHARS:
         for rx, reason, in_browser in _WEAK_RE:
             if (in_browser or not rendered) and rx.search(html):
