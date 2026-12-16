@@ -36,19 +36,26 @@ _CHALLENGE_MARKERS: list[tuple[str, str]] = [
     (r"verify you are (?:a )?human|unusual traffic from your computer", "human check"),
     (r"errors\.edgesuite\.net|access denied.{0,200}reference\s*#", "akamai block"),
 ]
-# Weak markers: legit pages include these too (login captchas, vendor scripts).
-# They count only when the page is otherwise thin.
-_WEAK_MARKERS: list[tuple[str, str]] = [
+# Weak markers: legit pages include these too (login captchas, vendor scripts, a page that merely
+# NAMES a vendor). They count only on thin pages, and are matched as markup/resource URLs, never as
+# plain words. `in_browser`: whether they still count on a browser-rendered page. Vendor scripts stay
+# on pages after a solved challenge, so only real widgets/prompts count there; genuine block pages in
+# a browser are caught by the strong markers above.
+_WEAK_MARKERS: list[tuple[str, str, bool]] = [
     # Cloudflare injects challenge-platform JS (bot detection) into normal pages as well.
-    (r"/cdn-cgi/challenge-platform", "cloudflare challenge"),
-    (r"cf-turnstile|challenges\.cloudflare\.com/turnstile", "cloudflare turnstile"),
-    (r"g-recaptcha|recaptcha/api\.js|hcaptcha\.com/1/api\.js|h-captcha", "captcha"),
-    (r"are you a (?:human|robot)", "human check"),
-    (r"_incapsula_resource", "imperva/incapsula"),
-    (r"perimeterx|datadome", "bot-management script"),
+    (r"/cdn-cgi/challenge-platform", "cloudflare challenge script", False),
+    (r'class=["\'][^"\']*cf-turnstile|challenges\.cloudflare\.com/turnstile', "cloudflare turnstile", False),
+    (r'class=["\'][^"\']*(?:g-recaptcha|h-captcha)|recaptcha/api\.js|hcaptcha\.com/1/api\.js', "captcha", True),
+    (r"are you a (?:human|robot)\s*\?", "human check", True),
+    (r"_incapsula_resource", "imperva/incapsula", False),
+    (
+        r"client\.perimeterx\.net|px-cdn\.net|px-cloud\.net|js\.datadome\.co|\.datado\.me/",
+        "bot-management script",
+        False,
+    ),
 ]
 _CHALLENGE_RE = [(re.compile(p, re.I), r) for p, r in _CHALLENGE_MARKERS]
-_WEAK_RE = [(re.compile(p, re.I), r) for p, r in _WEAK_MARKERS]
+_WEAK_RE = [(re.compile(p, re.I), r, b) for p, r, b in _WEAK_MARKERS]
 WEAK_THIN_CHARS = 1_500
 RENDERED_TRUST_CHARS = 500  # rendered DOM with this much text and no challenge markers beats stale headers
 
@@ -103,8 +110,8 @@ def detect(
         # 404/410/5xx are real errors, not bot walls: don't escalate to stealth for them.
         return Detection(Verdict.EMPTY, f"http {status}")
     if text_len < WEAK_THIN_CHARS:
-        for rx, reason in _WEAK_RE:
-            if rx.search(html):
+        for rx, reason, in_browser in _WEAK_RE:
+            if (in_browser or not rendered) and rx.search(html):
                 return Detection(Verdict.BLOCKED, reason)
 
     if not rendered and (_JS_SHELL_MARKERS.search(html) or _SPA_ROOT.search(html)) and text_len < 2_000:

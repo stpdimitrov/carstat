@@ -113,8 +113,10 @@ class StealthAdapter(BrowserAdapter):
     def _browser_kwargs(self, req: FetchRequest) -> dict[str, Any]:
         kw = super()._browser_kwargs(req)
         kw.update(solve_cloudflare=True, hide_canvas=True, block_webrtc=True, google_search=True)
-        # Scrapling waits for network idle BEFORE running the solver; a challenge page never goes idle,
-        # so network_idle=True burned the whole timeout (~90 s) first. The solver does its own waiting.
-        kw.update(network_idle=False, load_dom=True, wait=3_000)
-        kw["timeout"] = max(kw["timeout"], 90_000)
+        # Scrapling's solver waits for network idle (with the page timeout) before and after clicking the
+        # widget. Without the pre-solve idle wait it clicks before the widget is ready and retries after
+        # a ~timeout stall; with it, it solves in one pass. So keep network_idle and cap every wait by
+        # a short page timeout instead (each stall costs at most `timeout`).
+        kw.update(network_idle=True, load_dom=True)
+        kw["timeout"] = 30_000
         return kw

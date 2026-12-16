@@ -71,6 +71,7 @@ class Router:
         blocked = bool(profile and profile.needs_stealth)
         block_reason: str | None = None
         winner: tuple[Route, AdapterResult] | None = None
+        last_res: AdapterResult | None = None
         saw_empty = False
 
         # Phase 1: from the start rung upward. Phase 2 (only when we started from memory and it all
@@ -114,6 +115,8 @@ class Router:
                     log.exception("adapter %s crashed", route.label)
                     res = AdapterResult(outcome=Outcome.FAILED, detail=f"{type(e).__name__}: {e}")
                 ms = int((time.monotonic() - t0) * 1000)
+                if res.raw is not None:
+                    last_res = res
                 attempts.append(
                     Attempt(
                         route=route,
@@ -187,4 +190,12 @@ class Router:
             profile.winning_route = None
             self.profiles.put(profile)
         status = JobStatus.NO_DATA if saw_empty and not blocked else JobStatus.NEEDS_HUMAN
-        return FetchResult(status=status, domain=key, attempts=attempts)
+        # Keep the last page we actually saw, for debugging the hand-off (what did the wall look like?).
+        return FetchResult(
+            status=status,
+            domain=key,
+            attempts=attempts,
+            meta={"final_url": last_res.final_url} if last_res and last_res.final_url else {},
+            raw_size=len(last_res.raw) if last_res and last_res.raw else None,
+            raw=last_res.raw if last_res else None,
+        )

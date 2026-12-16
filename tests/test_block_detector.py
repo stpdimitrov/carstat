@@ -85,3 +85,31 @@ def test_rendered_thin_page_with_challenge_header_still_blocked():
 def test_unrendered_challenge_header_blocks(fixture_html):
     html = fixture_html("normal_with_cf_script.html")
     assert detect(200, html, {"cf-mitigated": "challenge"}).verdict == Verdict.BLOCKED
+
+
+def test_page_naming_vendors_is_not_blocked_after_solve(fixture_html):
+    # Synthetic stand-in for the solved nopecha /demo page: thin, names DataDome/PerimeterX/hCaptcha
+    # in plain text, keeps Cloudflare's challenge-platform script, and may carry stale headers.
+    html = fixture_html("solved_vendor_demo.html")
+    assert detect(200, html, rendered=True).verdict == Verdict.OK
+    assert detect(200, html, {"cf-mitigated": "challenge"}, rendered=True).verdict == Verdict.OK
+
+
+def test_vendor_names_in_text_are_not_markers():
+    html = b"<html><body><p>We compare DataDome and PerimeterX pricing.</p>" + b"x " * 150 + b"</body></html>"
+    assert detect(200, html).verdict == Verdict.OK
+
+
+def test_vendor_script_on_thin_http_page_is_block():
+    html = b'<html><head><script src="https://js.datadome.co/tags.js"></script></head><body>hi</body></html>'
+    assert detect(200, html).verdict == Verdict.BLOCKED
+
+
+def test_vendor_script_on_rendered_page_is_not_block_by_itself():
+    html = b'<html><head><script src="https://js.datadome.co/tags.js"></script></head><body>' + b"word " * 120
+    assert detect(200, html + b"</body></html>", rendered=True).verdict == Verdict.OK
+
+
+def test_rendered_captcha_widget_on_thin_page_still_blocked():
+    html = b'<html><body><div class="g-recaptcha" data-sitekey="x"></div>Please verify</body></html>'
+    assert detect(200, html, rendered=True).verdict == Verdict.BLOCKED

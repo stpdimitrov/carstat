@@ -127,3 +127,9 @@ async def test_max_route_caps_ladder():
     r, ad, _ = make(catalog=[Outcome.SKIPPED], http=[Outcome.BLOCKED])
     res = await r.fetch(FetchRequest(url="https://site.com", max_route=Route.HTTP))
     assert res.status == JobStatus.NEEDS_HUMAN and ad[Route.STEALTH].calls == 0
+
+
+async def test_failure_keeps_last_seen_page_for_debugging():
+    r, _, _ = make(catalog=[Outcome.SKIPPED], http=[Outcome.BLOCKED], stealth=[Outcome.BLOCKED])
+    res = await r.fetch(URL)
+    assert res.status == JobStatus.NEEDS_HUMAN and res.raw == b"x"

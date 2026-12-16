@@ -62,9 +62,10 @@ async def test_http_403_challenge_blocked(server, adapter):
     assert res.outcome == Outcome.BLOCKED and res.status_code == 403
 
 
-def test_stealth_kwargs_skip_network_idle_before_solver(tmp_path):
+def test_stealth_kwargs_cap_solver_waits(tmp_path):
     from carstat.adapters.scrapling import StealthAdapter
 
     kw = StealthAdapter(Settings(home=tmp_path))._browser_kwargs(FetchRequest(url="https://x.com"))
     assert kw["solve_cloudflare"] is True
-    assert kw["network_idle"] is False
+    assert kw["network_idle"] is True  # the solver clicks too early without the pre-solve idle wait
+    assert kw["timeout"] <= 30_000  # caps each idle stall inside the solver

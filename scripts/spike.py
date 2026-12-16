@@ -75,6 +75,10 @@ async def main(only: set[int] | None) -> None:
                     "got": summarize(res.data) if res.data is not None else "-",
                     "sample": json.dumps(res.data, default=str, ensure_ascii=False)[:600],
                 }
+                if res.raw:
+                    Path("spike-results").mkdir(exist_ok=True)
+                    Path(f"spike-results/case{i}-run{run}.html").write_bytes(res.raw)
+                row["final_url"] = res.meta.get("final_url")
                 out.append(row)
                 print(json.dumps(row, ensure_ascii=False), flush=True)
     Path("spike-results").mkdir(exist_ok=True)
