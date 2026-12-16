@@ -84,16 +84,19 @@ names; force with `--schema`. Unknown data falls back to `generic`.
 from carstat.normalize.registry import BaseRecord, register
 from carstat.normalize.sites import site_mapping
 
+
 @register
 class JobPosting(BaseRecord):
     name = "job_posting"
-    jsonld_types = ("JobPosting",)          # auto-detect from JSON-LD
-    detect_keys = ("salary", "employer")    # auto-detect from field names
+    jsonld_types = ("JobPosting",)  # auto-detect from JSON-LD
+    detect_keys = ("salary", "employer")  # auto-detect from field names
     employer: str | None = None
     salary: str | None = None
 
-@site_mapping("jobs.example", "job_posting")   # optional, per-source field mapping
-def _m(row): return {"title": row["role"], "employer": row["org"], "url": row["link"]}
+
+@site_mapping("jobs.example", "job_posting")  # optional, per-source field mapping
+def _m(row):
+    return {"title": row["role"], "employer": row["org"], "url": row["link"]}
 ```
 
 Load it with `CARSTAT_PLUGINS=myplugins.job_posting`. Records land in the same `records` table (JSONB),
