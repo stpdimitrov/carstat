@@ -35,7 +35,7 @@ def _domain_ok(match_domain: str, wanted: str | None, aliases: list[str] | None 
 
 
 def residual_query(query: str, matched_words: list[str]) -> str:
-    """'BMW 550 lots' with matched ['lots'] -> 'BMW 550'. Capability words out, values in."""
+    """'sqlite stories' with matched ['stories'] -> 'sqlite'. Capability words out, values in."""
     drop = {w.lower() for w in matched_words}
     kept = [w for w in _WORD.findall(query) if w.lower() not in drop]
     return " ".join(kept) or query

@@ -1,8 +1,8 @@
 """carstat CLI.
 
 carstat fetch https://example.com/page --select price=.price
-carstat fetch "BMW 550 lots"
-carstat fetch "camry" --site iaai.com
+carstat fetch "hacker news sqlite"          # free text -> api-anything catalog
+carstat fetch sqlite --site hn.algolia.com
 carstat profile example.com
 """
 
@@ -17,7 +17,7 @@ from typing import Any
 
 import click
 
-from carstat.app import build_router
+from carstat.app import build_app
 from carstat.config import get_settings
 from carstat.core.models import FetchRequest, LearnSpec, Route
 from carstat.core.router import JsonProfileStore
@@ -61,6 +61,8 @@ def main(verbose: bool) -> None:
 @click.option("--start", type=click.Choice(ROUTES), help="Force the first rung.")
 @click.option("--max", "max_route", type=click.Choice(ROUTES), default="stealth", show_default=True)
 @click.option("--save-raw", type=click.Path(path_type=Path), help="Write the raw body to this file.")
+@click.option("--schema", "schema_name", help="Normalize into this schema (default: auto-detect).")
+@click.option("--no-db", is_flag=True, help="Don't touch Postgres: JSON route memory, nothing stored.")
 @click.option("--full", is_flag=True, help="Print all data (default trims long lists).")
 def fetch(
     target: str,
@@ -73,6 +75,8 @@ def fetch(
     start: str | None,
     max_route: str,
     save_raw: Path | None,
+    schema_name: str | None,
+    no_db: bool,
     full: bool,
 ) -> None:
     """Fetch TARGET (a URL or a free-text query) through the router and print JSON."""
@@ -88,13 +92,19 @@ def fetch(
         wait_selector=wait_selector,
         start_route=Route[start.upper()] if start else None,
         max_route=Route[max_route.upper()],
+        schema=schema_name,
     )
 
-    async def go() -> Any:
-        with build_router() as router:
-            return await router.fetch(req)
+    async def go() -> tuple[Any, dict[str, Any] | None]:
+        async with build_app(use_db=not no_db) as app:
+            if app.sessions is None:
+                return await app.router.fetch(req), None
+            from carstat.service import run_job
 
-    res = asyncio.run(go())
+            o = await run_job(req, app.router, app.sessions)
+            return o.result, {"job_id": o.job_id, **o.stats}
+
+    res, stored = asyncio.run(go())
     if save_raw and res.raw:
         save_raw.write_bytes(res.raw)
     out = res.model_dump(mode="json")
@@ -103,6 +113,8 @@ def fetch(
         a["route"] = Route(a["route"]).label
     if not full:
         out["data"] = _trim(out["data"])
+    if stored is not None:
+        out["stored"] = stored
     click.echo(json.dumps(out, indent=2, ensure_ascii=False, default=str))
     sys.exit(0 if res.status == "done" else 2)
 
@@ -111,8 +123,59 @@ def fetch(
 @click.argument("domain")
 def profile(domain: str) -> None:
     """Show the stored site profile for DOMAIN."""
-    p = JsonProfileStore(get_settings().profiles_file).get(domain)
+    p = asyncio.run(JsonProfileStore(get_settings().profiles_file).get(domain))
     click.echo(p.model_dump_json(indent=2) if p else "null")
+
+
+@main.group()
+def db() -> None:
+    """Database commands."""
+
+
+@db.command("upgrade")
+@click.option("--revision", default="head", show_default=True)
+def db_upgrade(revision: str) -> None:
+    """Apply Alembic migrations to CARSTAT_DATABASE_URL."""
+    from carstat.storage.migrate import upgrade
+
+    upgrade(get_settings().database_url, revision)
+    click.echo(f"database at {revision}")
+
+
+@main.command()
+@click.option("--schema", "schema_name")
+@click.option("--source")
+@click.option("--limit", default=20, show_default=True)
+def records(schema_name: str | None, source: str | None, limit: int) -> None:
+    """Latest stored records (JSON)."""
+    from carstat.service import latest_records
+    from carstat.storage.db import make_engine, make_sessionmaker
+
+    async def go() -> list[dict[str, Any]]:
+        engine = make_engine(get_settings().database_url)
+        try:
+            return await latest_records(make_sessionmaker(engine), schema_name, source, limit)
+        finally:
+            await engine.dispose()
+
+    click.echo(json.dumps(asyncio.run(go()), indent=2, ensure_ascii=False, default=str))
+
+
+@main.command()
+@click.argument("raw_id", type=int)
+def renormalize(raw_id: int) -> None:
+    """Re-run the normalizer on a stored raw response (no network)."""
+    from carstat.service import renormalize_raw
+    from carstat.storage.db import make_engine, make_sessionmaker
+
+    async def go() -> dict[str, int]:
+        engine = make_engine(get_settings().database_url)
+        try:
+            return await renormalize_raw(raw_id, make_sessionmaker(engine))
+        finally:
+            await engine.dispose()
+
+    click.echo(json.dumps(asyncio.run(go())))
 
 
 def _trim(x: Any, n: int = 5) -> Any:

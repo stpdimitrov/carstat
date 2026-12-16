@@ -7,7 +7,7 @@ from enum import IntEnum, StrEnum
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def utcnow() -> datetime:
@@ -42,6 +42,8 @@ class LearnSpec(BaseModel):
 class FetchRequest(BaseModel):
     """One of: url | query | site+query. Domain-agnostic."""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     url: str | None = None
     query: str | None = None
     site: str | None = None  # domain or api-anything site name
@@ -49,6 +51,9 @@ class FetchRequest(BaseModel):
     op: str | None = None
     op_args: dict[str, Any] | None = None
     learn: LearnSpec | None = None
+    schema_name: str | None = Field(
+        default=None, alias="schema"
+    )  # any registered schema; None = auto-detect, fallback generic
     selectors: dict[str, str] = Field(default_factory=dict)  # name -> css, for HTML routes
     wait_selector: str | None = None
     start_route: Route | None = None  # force a start rung (debug)

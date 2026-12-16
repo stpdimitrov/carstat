@@ -6,6 +6,18 @@ on:
 jobs:
   python:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: carstat
+          POSTGRES_PASSWORD: carstat
+          POSTGRES_DB: carstat_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U carstat" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CARSTAT_TEST_DATABASE_URL: postgresql://carstat:carstat@localhost:5432/carstat_test
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

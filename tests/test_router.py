@@ -39,7 +39,7 @@ async def test_static_site_http_wins_and_is_remembered():
     r, ad, store = make(catalog=[Outcome.SKIPPED], learn=[Outcome.FAILED], http=[Outcome.OK, Outcome.OK])
     res = await r.fetch(URL)
     assert res.status == JobStatus.DONE and res.route == Route.HTTP
-    assert store.get("site.com").winning_route == Route.HTTP
+    assert (await store.get("site.com")).winning_route == Route.HTTP
     # second run starts at HTTP: catalog not called again
     res2 = await r.fetch(URL)
     assert res2.route == Route.HTTP and ad[Route.CATALOG].calls == 1
@@ -58,7 +58,7 @@ async def test_block_on_http_jumps_to_stealth():
     res = await r.fetch(URL)
     assert res.route == Route.STEALTH
     assert ad[Route.BROWSER].calls == 0
-    p = store.get("site.com")
+    p = await store.get("site.com")
     assert p.needs_stealth and p.winning_route == Route.STEALTH
 
 
@@ -75,7 +75,7 @@ async def test_everything_blocked_hands_off_and_never_loops():
     res = await r.fetch(URL)
     assert res.status == JobStatus.NEEDS_HUMAN
     assert sum(a.calls for a in ad.values()) == 3  # catalog, http, stealth - each once
-    p = store.get("site.com")
+    p = await store.get("site.com")
     assert p.failure_count == 1 and p.winning_route is None and p.needs_stealth
 
 
@@ -87,7 +87,9 @@ async def test_browser_empty_is_soft_block():
 
 async def test_remembered_route_failure_falls_back_to_cheaper_rungs():
     r, ad, store = make(catalog=[Outcome.SKIPPED], http=[Outcome.OK], stealth=[Outcome.FAILED])
-    store.put(SiteProfile(domain="site.com", winning_route=Route.STEALTH, needs_stealth=True, last_probe_at=utcnow()))
+    await store.put(
+        SiteProfile(domain="site.com", winning_route=Route.STEALTH, needs_stealth=True, last_probe_at=utcnow())
+    )
     res = await r.fetch(URL)
     assert res.route == Route.HTTP
     assert [a[0] for a in routes(res)] == ["stealth", "catalog", "learn", "http"]  # learn skipped
@@ -97,10 +99,10 @@ async def test_remembered_route_failure_falls_back_to_cheaper_rungs():
 async def test_reprobe_starts_from_cheapest_and_clears_stealth():
     r, _, store = make(catalog=[Outcome.SKIPPED], http=[Outcome.OK])
     old = utcnow() - timedelta(days=30)
-    store.put(SiteProfile(domain="site.com", winning_route=Route.STEALTH, needs_stealth=True, last_probe_at=old))
+    await store.put(SiteProfile(domain="site.com", winning_route=Route.STEALTH, needs_stealth=True, last_probe_at=old))
     res = await r.fetch(URL)
     assert res.route == Route.HTTP
-    p = store.get("site.com")
+    p = await store.get("site.com")
     assert not p.needs_stealth and p.last_probe_at > old
 
 

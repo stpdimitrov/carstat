@@ -22,6 +22,13 @@ class Settings(BaseSettings):
     browser_timeout_ms: int = 60_000
     proxy: str | None = None
     headless: bool = True
+    # Storage
+    database_url: str = "postgresql+psycopg://carstat:carstat@localhost:5432/carstat"
+    store_raw_bodies: bool = True
+    # Normalizer
+    llm_extraction: bool = False  # pluggable LLM extractor, off by default
+    # Extra schema/site-mapping plugin modules, comma-separated (read by normalize.registry at load)
+    plugins: str = ""
     # Router
     reprobe_after_days: int = 7
 
