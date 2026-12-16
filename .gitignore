@@ -9,3 +9,5 @@ __pycache__/
 .ruff_cache/
 .carstat/
 spike-results/*.html
+spike-results/results.json
+spike-results/log.txt
