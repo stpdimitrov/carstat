@@ -131,7 +131,12 @@ the site's home page (through the same http -> browser -> stealth ladder), finds
 (schema.org SearchAction or a GET search form), saves that template on the site profile, and fetches the
 results page. If a site searches only through JavaScript, set the template yourself:
 `PATCH /v1/sites/shop.example {"search_url": "https://shop.example/search?q={query}"}`.
-A `url` with spaces is rejected with a hint. A page the site answers with 404/410 ends as `not_found`.
+Forms guarded by a captcha/token field are skipped (Carstat never solves those). If the search page bounces
+back to the home page, the template is marked unusable (`search_url_unusable`, cleared when you PATCH a new
+`search_url`) and Carstat browses instead: it follows up to two same-site links whose path or text names the
+query (e.g. `/acme/` then `/acme/blue-lamp/`) and keeps only listed items that mention the rest of the query.
+If nothing matches, the job ends `needs_human` with no records: the front page is never stored as a search
+result. A `url` with spaces is rejected with a hint. A page the site answers with 404/410 ends as `not_found`.
 
 ## Ops
 

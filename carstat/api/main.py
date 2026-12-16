@@ -356,6 +356,8 @@ async def patch_site(domain: str, body: SitePatch, st: ApiState = Depends(state)
         p.last_probe_at = None if wr is None else p.last_probe_at
     for k, v in upd.items():
         setattr(p, k, v)
+    if "search_url" in upd:
+        p.search_url_unusable = False  # a person set it: use it
     await store.put(p)
     return SiteOut(domain=domain, profile=p.model_dump(mode="json"))
 

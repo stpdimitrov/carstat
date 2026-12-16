@@ -29,6 +29,7 @@ class SiteProfile(BaseModel):
     max_concurrency: int | None = None
     # site + query without a URL: the site's search page, "{query}" is replaced (found or set via PATCH)
     search_url: str | None = None
+    search_url_unusable: bool = False  # its search page bounced to the front page: browse links instead
 
 
 class ProfileStore(Protocol):
