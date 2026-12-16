@@ -115,6 +115,14 @@ job per candidate site from the api-anything catalog; the parent closes when all
 `webhook_url` gets one POST when the job (or parent) finishes. `CARSTAT_AUTH_REQUIRED=false` turns keys
 off for local use.
 
+## Lists without selectors
+
+With no `selectors`, every fetched page is also scanned for a listing: a run of sibling elements with the
+same shape (cards, rows, results) that each carry a link and text, or a table with a header row. Each
+item becomes its own record: `title`, `url`, `image`, `price`, `description`, every `Label: value` /
+`<dt>`/`<dd>` pair as its own field, and `text`. Navigation, headers and footers are ignored. A publisher's
+own JSON-LD list still wins when there is one; a page with no list stays one page record.
+
 ## Search a site (site + query)
 
 Send `{"site": "shop.example", "query": "blue lamp"}` (in the UI or CLI, `shop.example blue lamp` or
