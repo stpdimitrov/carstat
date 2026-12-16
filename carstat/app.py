@@ -20,6 +20,7 @@ class App:
     settings: Settings
     router: Router
     sessions: async_sessionmaker[AsyncSession] | None  # None = no DB (--no-db)
+    apianything: ApiAnything | None = None
 
 
 def build_adapters(s: Settings, aa: ApiAnything) -> list[Adapter]:
@@ -46,7 +47,8 @@ async def build_app(settings: Settings | None = None, *, use_db: bool = True) ->
     else:
         profiles = JsonProfileStore(s.profiles_file)
     try:
-        yield App(s, Router(build_adapters(s, aa), profiles, reprobe_after=s.reprobe_after), sessions)
+        router = Router(build_adapters(s, aa), profiles, reprobe_after=s.reprobe_after)
+        yield App(s, router, sessions, aa if s.apianything_enabled else None)
     finally:
         aa.close()
         if engine is not None:

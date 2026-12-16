@@ -14,6 +14,11 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.36",
     "psycopg[binary]>=3.2",
     "alembic>=1.14",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "arq>=0.26",
+    "redis>=5.2",
+    "httpx>=0.28",
 ]
 
 [project.scripts]
@@ -25,6 +30,7 @@ dev = [
     "pytest-asyncio>=0.24",
     "ruff>=0.8",
     "mypy>=1.13",
+    "fakeredis>=2.26",
 ]
 
 [build-system]
@@ -43,6 +49,9 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Security", "fastapi.Header"]
 
 [tool.mypy]
 python_version = "3.12"

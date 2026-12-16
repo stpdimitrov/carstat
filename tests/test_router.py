@@ -125,10 +125,52 @@ async def test_query_empty_results_is_no_data():
     assert res.status == JobStatus.NO_DATA
 
 
-async def test_max_route_caps_ladder():
-    r, ad, _ = make(catalog=[Outcome.SKIPPED], http=[Outcome.BLOCKED])
-    res = await r.fetch(FetchRequest(url="https://site.com", max_route=Route.HTTP))
-    assert res.status == JobStatus.NEEDS_HUMAN and ad[Route.STEALTH].calls == 0
+async def test_pool_cap_escalates_without_failing():
+    r, ad, store = make(catalog=[Outcome.SKIPPED], http=[Outcome.BLOCKED])
+    res = await r.fetch(FetchRequest(url="https://site.com", pool_max=Route.HTTP))
+    assert res.status == JobStatus.ESCALATE and res.next_route == Route.STEALTH
+    assert ad[Route.STEALTH].calls == 0
+    p = await store.get("site.com")
+    assert p is None or p.failure_count == 0  # not a failure: profile untouched
+
+
+async def test_caller_max_route_is_a_hard_ceiling_not_an_escalation():
+    r, ad, _ = make(catalog=[Outcome.SKIPPED], http=[Outcome.NEEDS_JS])
+    res = await r.fetch(FetchRequest(url="https://site.com", max_route=Route.HTTP, pool_max=Route.HTTP))
+    assert res.status == JobStatus.NEEDS_HUMAN and res.next_route is None
+    assert ad[Route.BROWSER].calls == 0 and routes(res)[-1] == ("browser", "skipped")
+
+
+async def test_pool_max_is_never_stored():
+    assert "pool_max" not in FetchRequest(url="https://site.com", pool_max=Route.HTTP).model_dump()
+
+
+async def test_escalate_to_browser_when_http_fails_or_needs_js():
+    for out in (Outcome.FAILED, Outcome.NEEDS_JS):
+        r, ad, _ = make(catalog=[Outcome.SKIPPED], http=[out])
+        res = await r.fetch(FetchRequest(url="https://site.com", pool_max=Route.HTTP))
+        assert res.status == JobStatus.ESCALATE and res.next_route == Route.BROWSER
+        assert ad[Route.BROWSER].calls == 0
+
+
+async def test_continuation_from_stealth_assumes_block():
+    r, ad, _ = make(stealth=[Outcome.OK])
+    res = await r.fetch(FetchRequest(url="https://site.com", start_route=Route.STEALTH))
+    assert res.route == Route.STEALTH and ad[Route.HTTP].calls == 0
+
+
+async def test_remembered_browser_route_escalates_immediately_from_light_pool():
+    r, ad, store = make(browser=[Outcome.OK])
+    await store.put(SiteProfile(domain="site.com", winning_route=Route.BROWSER, last_probe_at=utcnow()))
+    res = await r.fetch(FetchRequest(url="https://site.com", pool_max=Route.HTTP))
+    assert res.status == JobStatus.ESCALATE and res.next_route == Route.BROWSER
+    assert sum(a.calls for a in ad.values()) == 0
+
+
+async def test_query_only_never_escalates():
+    r, _, _ = make(catalog=[Outcome.FAILED])
+    res = await r.fetch(FetchRequest(query="x", pool_max=Route.HTTP))
+    assert res.status == JobStatus.NEEDS_HUMAN
 
 
 async def test_failure_keeps_last_seen_page_for_debugging():

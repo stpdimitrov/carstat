@@ -24,6 +24,9 @@ class SiteProfile(BaseModel):
     last_probe_at: datetime | None = None  # last run that started from the cheapest rung
     failure_count: int = 0  # consecutive
     last_block_reason: str | None = None
+    # Per-domain politeness overrides (None = pool defaults); set via PATCH /v1/sites/{domain}
+    rate_per_min: int | None = None
+    max_concurrency: int | None = None
 
 
 class ProfileStore(Protocol):

@@ -1,4 +1,5 @@
-# Local dev dependencies. Phase 3/4 add api, workers and redis here.
+# Local dependencies. API and workers run on the host (`carstat api`, `carstat worker ...`);
+# Phase 4 adds them here as containers.
 services:
   postgres:
     image: postgres:16-alpine
@@ -14,5 +15,16 @@ services:
       test: ["CMD-SHELL", "pg_isready -U carstat"]
       interval: 5s
       retries: 10
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
 volumes:
   pgdata:
+  redisdata:

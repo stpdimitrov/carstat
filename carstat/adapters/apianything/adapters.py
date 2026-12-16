@@ -73,6 +73,24 @@ class CatalogAdapter:
             return AdapterResult(outcome=Outcome.FAILED, detail=f"{type(e).__name__}: {e}"[:500])
 
 
+async def discover(aa: ApiAnything, query: str, limit: int) -> list[dict[str, Any]]:
+    """Free-text query -> best callable op per candidate site: [{site, domain, op, args}]."""
+    try:
+        found = await aa.find(query)
+    except ApiAnythingUnavailable:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for c in candidates(found, query=query, domain=None, url=None):
+        if c.site in seen:
+            continue
+        seen.add(c.site)
+        out.append({"site": c.site, "domain": c.domain, "op": c.op, "args": c.args})
+        if len(out) >= limit:
+            break
+    return out
+
+
 class LearnAdapter:
     route = Route.LEARN
 

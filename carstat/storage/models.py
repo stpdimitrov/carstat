@@ -46,8 +46,23 @@ class Job(Base):
     stats: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)  # records new/updated/invalid
     error: Mapped[str | None] = mapped_column(Text)
     api_key_id: Mapped[int | None] = mapped_column(ForeignKey("api_keys.id", ondelete="SET NULL"))
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    queue: Mapped[str | None] = mapped_column(String(20))  # light | browser (current/last pool)
+    webhook_url: Mapped[str | None] = mapped_column(Text)
+    tries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = _now_col()
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class JobRecord(Base):
+    """Which records a job produced or re-observed (a record keeps only its *last* job)."""
+
+    __tablename__ = "job_records"
+
+    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+    record_id: Mapped[int] = mapped_column(ForeignKey("records.id", ondelete="CASCADE"), primary_key=True, index=True)
+    change: Mapped[str] = mapped_column(String(10))  # new | updated | unchanged | invalid
 
 
 class Site(Base):

@@ -1,15 +1,16 @@
-"""One job end-to-end: route -> raw -> normalize -> records. Used by the CLI now, workers in phase 3."""
+"""Jobs end-to-end: submit (API) and execute (worker/CLI): route -> raw -> normalize -> records."""
 
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from carstat.core.models import FetchRequest, FetchResult
+from carstat.core.models import FetchRequest, FetchResult, JobStatus, Route, utcnow
 from carstat.core.router import Router
 from carstat.normalize import normalize
 from carstat.storage import repository as repo
@@ -24,6 +25,13 @@ class JobOutcome:
     result: FetchResult
     stats: dict[str, Any]
 
+    @property
+    def escalate_to(self) -> Route | None:
+        return self.result.next_route if self.result.status == JobStatus.ESCALATE else None
+
+
+TERMINAL = {"done", "no_data", "needs_human", "error"}
+
 
 def _source(req: FetchRequest, res: FetchResult) -> str | None:
     aa = res.meta.get("apianything")
@@ -32,17 +40,57 @@ def _source(req: FetchRequest, res: FetchResult) -> str | None:
     return res.domain or req.domain
 
 
-async def run_job(req: FetchRequest, router: Router, sessions: async_sessionmaker[AsyncSession]) -> JobOutcome:
+def request_of(job: Job) -> FetchRequest:
+    return FetchRequest.model_validate(job.request)
+
+
+async def submit_job(
+    sessions: async_sessionmaker[AsyncSession],
+    req: FetchRequest,
+    *,
+    webhook_url: str | None = None,
+    api_key_id: int | None = None,
+    parent_id: uuid.UUID | None = None,
+) -> Job:
+    """Create a queued job (API side). The caller enqueues it."""
     async with sessions() as s, s.begin():
-        job = await repo.create_job(s, req)
+        return await repo.create_job(
+            s, req, status="queued", webhook_url=webhook_url, api_key_id=api_key_id, parent_id=parent_id
+        )
+
+
+async def execute_job(
+    job_id: uuid.UUID | str,
+    router: Router,
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    pool_max: Route | None = None,
+    start_route: Route | None = None,
+    queue: str | None = None,
+) -> JobOutcome:
+    """Run one job on this pool (worker side). Returns ESCALATE when a heavier pool must continue."""
+    jid = uuid.UUID(str(job_id))
+    async with sessions() as s, s.begin():
+        job = await s.get(Job, jid, with_for_update=True)
+        if job is None:
+            raise LookupError(f"job {jid} not found")
+        job.status, job.queue, job.tries = "running", queue, (job.tries or 0) + 1
+        job.started_at = job.started_at or utcnow()
+        req = request_of(job)
+    req = req.model_copy(update={"pool_max": pool_max, "start_route": start_route or req.start_route})
     try:
         res = await router.fetch(req)
         async with sessions() as s, s.begin():
-            job = await s.merge(job)
+            job = await s.get(Job, jid, with_for_update=True)
+            assert job is not None
+            if res.status == JobStatus.ESCALATE:
+                job.status = "queued"
+                job.attempts = [*(job.attempts or []), *repo.attempts_json(res)]
+                return JobOutcome(str(jid), res, {})
             source = _source(req, res)
             raw = await repo.save_raw(s, job, res, source)
             stats: dict[str, Any] = {}
-            if res.data is not None and res.status == "done":
+            if res.data is not None and res.status == JobStatus.DONE:
                 rows = normalize(
                     res.data,
                     source=source,
@@ -51,13 +99,20 @@ async def run_job(req: FetchRequest, router: Router, sessions: async_sessionmake
                 )
                 stats = {**await repo.upsert_records(s, rows, job, raw), "schema": rows[0].schema if rows else None}
             await repo.finish_job(s, job, res, stats)
-        return JobOutcome(str(job.id), res, stats)
+        return JobOutcome(str(jid), res, stats)
     except Exception as e:
-        log.exception("job %s failed", job.id)
+        log.exception("job %s failed", jid)
         async with sessions() as s, s.begin():
-            job = await s.merge(job)
-            await repo.finish_job(s, job, None, {}, error=f"{type(e).__name__}: {e}")
+            job = await s.get(Job, jid)
+            if job is not None:
+                await repo.finish_job(s, job, None, {}, error=f"{type(e).__name__}: {e}")
         raise
+
+
+async def run_job(req: FetchRequest, router: Router, sessions: async_sessionmaker[AsyncSession]) -> JobOutcome:
+    """Inline: create + run on every rung (CLI, tests)."""
+    job = await submit_job(sessions, req)
+    return await execute_job(job.id, router, sessions)
 
 
 async def renormalize_raw(raw_id: int, sessions: async_sessionmaker[AsyncSession]) -> dict[str, Any]:

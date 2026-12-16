@@ -8,10 +8,12 @@ Universal scraping service. One router in front of two libraries, used as depend
 **Domain-agnostic.** The core (router, block detector, extraction, storage, normalizer pipeline, CLI) knows no
 data domain; `tests/test_universal.py` enforces it. Cars are one example plugin, like products or listings.
 
-## Status: Phase 2 (core)
+## Status: Phase 3 (service, local)
 
 Phase 1: router ladder, adapters, block detector, CLI. Phase 2: Postgres + Alembic, site profiles in the
-DB, universal normalizer with a schema registry, job pipeline. API and workers come in phase 3, ops in phase 4.
+DB, universal normalizer with a schema registry, job pipeline. Phase 3: HTTP API, Redis queues with two
+worker pools, per-domain rate limits, webhooks, API keys, multi-site discovery. Ops (phase 4) and Render
+deployment (phase 5) come next.
 
 ```
 request (url | query | site+query)
@@ -30,7 +32,7 @@ Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/), Node ≥ 22.13 (ap
 
 ```sh
 uv sync
-docker compose up -d postgres   # local Postgres 16
+docker compose up -d postgres redis   # local Postgres 16 + Redis 7
 cp .env.example .env
 uv run carstat db upgrade       # Alembic migrations
 uv run scrapling install        # downloads the browsers for routes 4-5
@@ -57,6 +59,44 @@ uv run python scripts/spike.py   # phase-1 spike on 3 sites + a free-text query
 
 Exit code 0 = done, 2 = needs_human / no_data. Output is JSON: route that won, every attempt with
 its outcome, and extracted data (page basics, JSON-LD, named selectors).
+
+## Service (local)
+
+```sh
+uv run carstat apikey create my-app          # prints the key once (stored hashed)
+uv run carstat api                           # http://127.0.0.1:8000/docs
+uv run carstat worker light                  # catalog, learn, http: many jobs at once
+uv run carstat worker browser                # browser + stealth: few jobs at once
+```
+
+```sh
+curl -s -X POST localhost:8000/v1/jobs -H "X-API-Key: $KEY" -H 'content-type: application/json' \
+  -d '{"url": "https://books.toscrape.com/", "webhook_url": "https://my.app/hooks/carstat"}'
+curl -s localhost:8000/v1/jobs/<id> -H "X-API-Key: $KEY"           # status, attempts, child jobs, records
+curl -s 'localhost:8000/v1/records?schema=product&where={"currency":"EUR"}' -H "X-API-Key: $KEY"
+curl -s 'localhost:8000/v1/records/export?format=csv' -H "X-API-Key: $KEY" > records.csv
+curl -s -X PATCH localhost:8000/v1/sites/site.com -H "X-API-Key: $KEY" -d '{"rate_per_min": 5}' \
+  -H 'content-type: application/json'                                # override what the router learned
+```
+
+| Endpoint | |
+|---|---|
+| `POST /v1/jobs` | queue a scrape (`url` \| `query` \| `site`+`query`), returns 202 at once |
+| `GET /v1/jobs[/{id}]` | status, route, attempts, children, records written by the job |
+| `GET /v1/records` | filters `schema`, `source`, `valid`, `since`, `where` (JSON containment), cursor paging |
+| `GET /v1/records/{id}` | record with its change history |
+| `GET /v1/records/export` | stream CSV or JSON |
+| `GET/PATCH /v1/sites[/{domain}]` | learned site profiles; force a route, selectors, rate, concurrency, or reset |
+| `GET /health` | Postgres + Redis (no key) |
+
+How a job runs: every job starts on the **light** queue (rungs 1-3). If it needs a browser the router
+returns `escalate` and the job moves to the **browser** queue, continuing from that rung (a block goes
+straight to stealth). Each pool takes a per-domain slot from Redis first (token bucket + concurrency
+lease, shared by all worker processes); a busy domain defers the job instead of blocking a worker.
+Crashes retry with backoff (`CARSTAT_MAX_TRIES`). A free-text query without a site fans out to one child
+job per candidate site from the api-anything catalog; the parent closes when all children finish. A
+`webhook_url` gets one POST when the job (or parent) finishes. `CARSTAT_AUTH_REQUIRED=false` turns keys
+off for local use.
 
 ## Data model (Postgres)
 
@@ -114,6 +154,9 @@ carstat/
   normalize/              schema registry, schemas, site mappings, pipeline
   storage/                SQLAlchemy models, Alembic migrations, repository, Pg profile store
   service.py              one job end-to-end: route -> raw -> normalize -> records
+  api/                    FastAPI app, API keys, request/response schemas
+  workers/                arq tasks (light/browser pools), Redis domain limiter, webhooks
+  discovery/fanout.py     free-text query -> one child job per candidate site
   cli.py, app.py, config.py
 ```
 
@@ -123,4 +166,5 @@ carstat/
 uv run pytest -q && uv run ruff check . && uv run mypy carstat
 ```
 Tests are offline: recorded HTML fixtures and a local HTTP server. DB tests run when
-`CARSTAT_TEST_DATABASE_URL` is set (CI provides Postgres); the test DB is wiped.
+`CARSTAT_TEST_DATABASE_URL` is set, Redis tests when `CARSTAT_TEST_REDIS_URL` is set (CI provides both);
+both test databases are wiped.
