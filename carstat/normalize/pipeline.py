@@ -69,8 +69,11 @@ def extract_rows(data: Any) -> tuple[list[dict[str, Any]], str]:
         rows = [{k: (v[i] if i < len(v) else None) for k, v in fields.items()} for i in range(n)]
         return rows, "fields"
     items = _jsonld_items(data.get("json_ld") or [])
-    if items:
+    listed = data.get("items") if isinstance(data.get("items"), list) else []
+    if len(items) >= 2 or (items and not listed):  # publisher's own structured data wins
         return items, "jsonld"
+    if listed:
+        return [i for i in listed if isinstance(i, dict)], "list"
     page = {"title": data.get("title"), "url": data.get("canonical"), "description": data.get("description")}
     return ([page] if any(page.values()) else []), "page"
 
@@ -161,8 +164,8 @@ def normalize(
     raw_text: str | None = None,
 ) -> list[NormalizedRow]:
     rows, kind = extract_rows(data)
-    if isinstance(data, dict) and data.get("canonical"):
-        source_url = str(data["canonical"])
+    if isinstance(data, dict) and data.get("canonical") and kind in ("page", "jsonld"):
+        source_url = str(data["canonical"])  # list pages: canonical often points at the site root
     mapping = get_mapping(source)
     if mapping:
         schema_hint = schema_hint or mapping[0]

@@ -70,7 +70,7 @@ function splitTarget(text) {
     const host = new URL(isUrl ? head : `https://${head}`).hostname.replace(/^www\./, "");
     return { site: host, query: rest };
   }
-  return { query: text };
+  return { query: text.replace(/^(?:please\s+)?(?:search(?:\s+for)?|find|look\s+for|look\s+up)\s+/i, "") || text };
 }
 const formJSON = (f) => Object.fromEntries([...new FormData(f)].filter(([, v]) => v !== ""));
 
@@ -81,11 +81,12 @@ const views = {
       <input name="site" placeholder="site (optional)" size="16">
       <input name="schema" placeholder="schema (auto)" size="12">
       <select name="max_route">${["stealth","browser","http","learn","catalog"].map((r) => `<option>${r}</option>`).join("")}</select>
-      <button class="b">Queue job</button></form><div id="out"></div><div id="list"></div>`;
+      <button class="b">Queue job</button></form><div id="out"></div><div id="list"></div><div id="detail"></div>`;
     $("#nj").onsubmit = async (ev) => {
       ev.preventDefault();
       const f = formJSON(ev.target), body = { max_route: f.max_route, ...splitTarget(f.target) };
-      if (f.site) body.site = f.site; if (f.schema) body.schema = f.schema;
+      if (f.site) body.site = f.site.trim().replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/.*$/, "");
+      if (f.schema) body.schema = f.schema;
       try { const j = await api("/v1/jobs", { method: "POST", body: JSON.stringify(body) }); $("#out").innerHTML = `<p class="muted">queued ${esc(j.id)}: ${esc(body.url || (body.site ? `search ${body.site} for “${body.query}”` : `“${body.query}”`))}</p>`; list(); }
       catch (e) { $("#out").innerHTML = fail(e); }
     };
@@ -93,10 +94,11 @@ const views = {
       try {
         const jobs = await api("/v1/jobs?limit=100");
         $("#list").innerHTML = `<table><tr><th>job</th><th>status</th><th>site</th><th>route</th></tr>${jobs.map((j) =>
-          `<tr class="click" data-id="${esc(j.id)}"><td><code>${esc(j.id.slice(0, 8))}</code></td><td>${status(j.status)}</td><td>${esc(j.domain || j.site || "")}</td><td>${esc(j.route || "")}</td></tr>`).join("")}</table><div id="detail"></div>`;
+          `<tr class="click" data-id="${esc(j.id)}"><td><code>${esc(j.id.slice(0, 8))}</code></td><td>${status(j.status)}</td><td>${esc(j.domain || j.site || "")}</td><td>${esc(j.route || "")}</td></tr>`).join("")}</table>`;
         el.querySelectorAll("tr.click").forEach((tr) => tr.onclick = async () => {
           const d = await api(`/v1/jobs/${tr.dataset.id}?records=20`);
-          $("#detail").innerHTML = `<h3>Job ${esc(d.id)}</h3><pre>${esc(JSON.stringify(d, null, 2))}</pre>`;
+          $("#detail").innerHTML = `<h3>Job ${esc(d.id)} <button class="b" id="closed">Close</button></h3><pre>${esc(JSON.stringify(d, null, 2))}</pre>`;
+          $("#closed").onclick = () => { $("#detail").innerHTML = ""; };
         });
       } catch (e) { $("#list").innerHTML = fail(e); }
     };

@@ -8,6 +8,7 @@ WebRTC lock and a Google referer.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from carstat.adapters.scrapling.sessions import BrowserSessions
 from carstat.config import Settings
@@ -83,6 +84,12 @@ class HttpAdapter(_ScraplingBase):
         )
 
 
+def landed_elsewhere(wanted: str, final: str) -> bool:
+    """Different path, or the query string was dropped/changed (scheme, host case and trailing / ignored)."""
+    w, f = urlsplit(wanted), urlsplit(final)
+    return w.path.rstrip("/") != f.path.rstrip("/") or (bool(w.query) and w.query != f.query)
+
+
 _SESSION_LEVEL = {"headless", "hide_canvas", "block_webrtc", "proxy"}
 
 
@@ -111,12 +118,18 @@ class BrowserAdapter(_ScraplingBase):
     async def _get(self, req: FetchRequest) -> Any:
         assert req.url
         kw = self._browser_kwargs(req)
-        if self.sessions is not None:
-            site = req.domain or "_"
-            return await self.sessions.fetch(site, req.url, **{k: v for k, v in kw.items() if k not in _SESSION_LEVEL})
-        from scrapling.fetchers import StealthyFetcher
+        if self.sessions is None:
+            from scrapling.fetchers import StealthyFetcher
 
-        return await StealthyFetcher.async_fetch(req.url, **kw)
+            return await StealthyFetcher.async_fetch(req.url, **kw)
+        site = req.domain or "_"
+        kw = {k: v for k, v in kw.items() if k not in _SESSION_LEVEL}
+        page = await self.sessions.fetch(site, req.url, **kw)
+        if kw.get("solve_cloudflare") and landed_elsewhere(req.url, str(page.url)):
+            # A challenge can hand back the site's landing page instead of the URL asked for. The session
+            # now holds the clearance cookie, so open the target again (no challenge this time).
+            page = await self.sessions.fetch(site, req.url, **kw)
+        return page
 
 
 class StealthAdapter(BrowserAdapter):

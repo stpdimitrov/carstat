@@ -73,4 +73,11 @@ def extract_page(page: Any, selectors: dict[str, str] | None = None) -> tuple[di
     hits: int | None = None
     if selectors:
         data["fields"], hits = select(page, selectors)
+    else:  # no selectors: find the repeated cards/rows of a listing page on our own
+        from carstat.extract.items import extract_items
+
+        body = getattr(page, "body", None) or b""
+        items = extract_items(body, str(getattr(page, "url", "") or "")) if body else []
+        if items:
+            data["items"] = items
     return data, hits

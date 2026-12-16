@@ -10,6 +10,7 @@ The template found is saved on the profile, so the home page is fetched once per
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
@@ -47,7 +48,8 @@ def clean_query(q: str) -> str:
 
 
 def apply(template: str, query: str) -> str:
-    return template.replace(PLACEHOLDER, quote_plus(clean_query(query)))
+    # unescape: JSON-LD in HTML often carries "&amp;" (also repairs templates saved before this fix)
+    return html.unescape(template).replace(PLACEHOLDER, quote_plus(clean_query(query)))
 
 
 def split_target(text: str) -> tuple[str | None, str | None, str | None]:
@@ -145,6 +147,7 @@ def _form_template(page: str, base_url: str) -> str | None:
 def find_search_template(page: str | bytes, base_url: str) -> str | None:
     text = page.decode("utf-8", "replace") if isinstance(page, bytes) else page
     tpl = _ld_template(text) or _form_template(text, base_url)
+    tpl = html.unescape(tpl) if tpl else None
     if tpl and urlsplit(tpl).hostname is None:
         tpl = urljoin(base_url, tpl)
     return tpl

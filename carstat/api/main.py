@@ -51,9 +51,11 @@ def state(request: Request) -> ApiState:
 def to_request(body: JobIn) -> FetchRequest:
     if body.schema_name and body.schema_name not in schema_names():
         raise HTTPException(422, f"unknown schema {body.schema_name!r}; known: {schema_names()}")
+    from carstat.discovery.site_search import clean_query
+
     return FetchRequest(
         url=str(body.url) if body.url else None,
-        query=body.query,
+        query=clean_query(body.query) if body.query and body.site else body.query,
         site=body.site,
         schema=body.schema_name,
         selectors=body.selectors,

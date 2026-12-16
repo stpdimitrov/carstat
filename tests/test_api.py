@@ -206,3 +206,9 @@ async def test_site_search_url_override(api):
     assert ok.json()["profile"]["search_url"] == "https://shop.example/s?q={query}"
     bad = await api.patch("/v1/sites/shop.example", json={"search_url": "https://shop.example/s?q=lamp"})
     assert bad.status_code == 422
+
+
+async def test_site_query_drops_filler_words(api):
+    r = await api.post("/v1/jobs", json={"site": "shop.example", "query": "search for blue lamp"})
+    job = (await api.get(f"/v1/jobs/{r.json()['id']}")).json()
+    assert job["request"]["query"] == "blue lamp"
