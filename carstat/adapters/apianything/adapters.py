@@ -1,0 +1,97 @@
+"""CATALOG and LEARN rungs."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from carstat.adapters.apianything.client import ApiAnything, ApiAnythingUnavailable
+from carstat.adapters.apianything.matching import candidates
+from carstat.core.models import AdapterResult, FetchRequest, Outcome, Route
+from carstat.core.router.profiles import SiteProfile
+
+MAX_CANDIDATES = 3
+
+
+def _is_empty(data: Any) -> bool:
+    if data is None:
+        return True
+    if isinstance(data, dict) and "rows" in data and "columns" in data:
+        return not data["rows"]
+    return isinstance(data, (list, dict, str)) and len(data) == 0
+
+
+def _to_result(r: dict[str, Any], site: str, op: str, args: dict[str, Any]) -> AdapterResult:
+    meta = {"apianything": {"site": site, "op": op}, "args": args, "tier": r.get("tier")}
+    if r.get("ok"):
+        data = r.get("data")
+        if _is_empty(data):
+            return AdapterResult(outcome=Outcome.EMPTY, detail=f"{site}.{op}: no rows", data=data, meta=meta)
+        return AdapterResult(outcome=Outcome.OK, detail=f"{site}.{op} tier={r.get('tier')}", data=data, meta=meta)
+    klass = r.get("class")
+    detail = f"{site}.{op}: {klass}: {r.get('reason') or ''}".strip()
+    # api-anything's own 'blocked' is not a signal for Scrapling stealth: the HTML rungs decide that.
+    return AdapterResult(outcome=Outcome.FAILED, detail=detail[:500], meta=meta | {"class": klass})
+
+
+class CatalogAdapter:
+    route = Route.CATALOG
+
+    def __init__(self, aa: ApiAnything) -> None:
+        self.aa = aa
+
+    def skip_reason(self, req: FetchRequest, profile: SiteProfile | None) -> str | None:
+        return None
+
+    async def run(self, req: FetchRequest, profile: SiteProfile | None) -> AdapterResult:
+        try:
+            # Explicit op, or the op this site's profile remembers (only for the same query shape).
+            if req.op and req.site:
+                r = await self.aa.call(req.site, req.op, req.op_args)
+                return _to_result(r, req.site, req.op, req.op_args or {})
+
+            find_q = req.url or " ".join(x for x in [req.site, req.query] if x)
+            found = await self.aa.find(find_q)
+            if req.site and not req.url and not found.get("matches"):
+                found = await self.aa.find(req.site)
+            cands = candidates(found, query=req.query, domain=req.domain or req.site, url=req.url)
+            if not cands:
+                n = len(found.get("matches") or [])
+                hint = " (site known; pass op+args or a learn spec)" if n and req.url else ""
+                return AdapterResult(outcome=Outcome.SKIPPED, detail=f"no callable op in catalog{hint}")
+
+            last: AdapterResult | None = None
+            for c in cands[:MAX_CANDIDATES]:
+                r = await self.aa.call(c.site, c.op, c.args)
+                last = _to_result(r, c.site, c.op, c.args)
+                if last.outcome == Outcome.OK:
+                    return last
+            assert last is not None
+            return last
+        except ApiAnythingUnavailable as e:
+            return AdapterResult(outcome=Outcome.SKIPPED, detail=f"api-anything unavailable: {e}")
+        except Exception as e:
+            return AdapterResult(outcome=Outcome.FAILED, detail=f"{type(e).__name__}: {e}"[:500])
+
+
+class LearnAdapter:
+    route = Route.LEARN
+
+    def __init__(self, aa: ApiAnything) -> None:
+        self.aa = aa
+
+    def skip_reason(self, req: FetchRequest, profile: SiteProfile | None) -> str | None:
+        # learn_site needs a URL template + 3 real example values; it can't learn from a bare URL.
+        return None if req.learn else "no learn spec (trigger template + 3 example arg sets)"
+
+    async def run(self, req: FetchRequest, profile: SiteProfile | None) -> AdapterResult:
+        assert req.learn
+        spec = req.learn.model_dump(exclude_none=True)
+        try:
+            r = await self.aa.learn(**spec)
+        except ApiAnythingUnavailable as e:
+            return AdapterResult(outcome=Outcome.SKIPPED, detail=f"api-anything unavailable: {e}")
+        except Exception as e:
+            return AdapterResult(outcome=Outcome.FAILED, detail=f"{type(e).__name__}: {e}"[:500])
+        site = str(r.get("site") or req.site or "")
+        op = str(r.get("op") or req.learn.op or "")
+        return _to_result(r, site, op, req.learn.args)

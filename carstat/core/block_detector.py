@@ -1,0 +1,111 @@
+"""Classify a fetched page: blocked / JS shell / empty / ok. Pure function, no I/O."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class Verdict(StrEnum):
+    OK = "ok"
+    BLOCKED = "blocked"
+    NEEDS_JS = "needs_js"
+    EMPTY = "empty"
+
+
+@dataclass(frozen=True)
+class Detection:
+    verdict: Verdict
+    reason: str
+
+
+BLOCK_STATUSES = {401: "401 unauthorized", 403: "403 forbidden", 429: "429 rate limited"}
+
+# Strong markers: a page carrying these IS a challenge/block page.
+_CHALLENGE_MARKERS: list[tuple[str, str]] = [
+    (r"<title>\s*just a moment\.\.\.", "cloudflare interstitial"),
+    (r"cf-browser-verification|cf_chl_opt|window\._cf_chl", "cloudflare challenge"),
+    (r"attention required!\s*\|\s*cloudflare", "cloudflare block page"),
+    (r"checking (?:if the site connection is secure|your browser before accessing)", "browser check"),
+    (r"<title>\s*access denied\s*</title>|you don't have permission to access", "access denied page"),
+    (r"incapsula incident id|request unsuccessful\. incapsula", "imperva/incapsula"),
+    (r"px-captcha|human verification challenge", "perimeterx"),
+    (r"geo\.captcha-delivery\.com|ct\.captcha-delivery\.com", "datadome"),
+    (r"verify you are (?:a )?human|unusual traffic from your computer", "human check"),
+    (r"errors\.edgesuite\.net|access denied.{0,200}reference\s*#", "akamai block"),
+]
+# Weak markers: legit pages include these too (login captchas, vendor scripts).
+# They count only when the page is otherwise thin.
+_WEAK_MARKERS: list[tuple[str, str]] = [
+    # Cloudflare injects challenge-platform JS (bot detection) into normal pages as well.
+    (r"/cdn-cgi/challenge-platform", "cloudflare challenge"),
+    (r"cf-turnstile|challenges\.cloudflare\.com/turnstile", "cloudflare turnstile"),
+    (r"g-recaptcha|recaptcha/api\.js|hcaptcha\.com/1/api\.js|h-captcha", "captcha"),
+    (r"are you a (?:human|robot)", "human check"),
+    (r"_incapsula_resource", "imperva/incapsula"),
+    (r"perimeterx|datadome", "bot-management script"),
+]
+_CHALLENGE_RE = [(re.compile(p, re.I), r) for p, r in _CHALLENGE_MARKERS]
+_WEAK_RE = [(re.compile(p, re.I), r) for p, r in _WEAK_MARKERS]
+WEAK_THIN_CHARS = 1_500
+
+_JS_SHELL_MARKERS = re.compile(
+    r"(?:you need to enable javascript|please enable javascript|javascript is (?:required|disabled)"
+    r"|<noscript>[^<]{0,200}javascript)",
+    re.I,
+)
+_SPA_ROOT = re.compile(r'<div[^>]+id=["\'](?:root|app|__next|__nuxt|svelte)["\'][^>]*>\s*</div>', re.I)
+_TAGS = re.compile(r"<script\b.*?</script>|<style\b.*?</style>|<[^>]+>", re.I | re.S)
+_WS = re.compile(r"\s+")
+
+MIN_TEXT_CHARS = 200
+_SCAN_LIMIT = 200_000
+
+
+def visible_text_len(html: str) -> int:
+    return len(_WS.sub(" ", _TAGS.sub(" ", html)).strip())
+
+
+def detect(
+    status: int | None,
+    body: bytes | str | None,
+    headers: Mapping[str, str] | None = None,
+    *,
+    rendered: bool = False,
+    expected_hits: int | None = None,
+) -> Detection:
+    """Classify a response.
+
+    rendered: body came from a real browser (so a thin page is EMPTY, not NEEDS_JS).
+    expected_hits: number of user-selector matches; 0 means the selectors found nothing.
+    """
+    h = {k.lower(): v for k, v in (headers or {}).items()}
+    html = (body.decode("utf-8", "replace") if isinstance(body, bytes) else (body or ""))[:_SCAN_LIMIT]
+
+    for rx, reason in _CHALLENGE_RE:
+        if rx.search(html):
+            return Detection(Verdict.BLOCKED, reason)
+    if h.get("cf-mitigated") == "challenge":
+        return Detection(Verdict.BLOCKED, "cloudflare cf-mitigated header")
+    if status in BLOCK_STATUSES:
+        return Detection(Verdict.BLOCKED, BLOCK_STATUSES[status])
+    text_len = visible_text_len(html)
+    if status == 503 and ("cloudflare" in h.get("server", "").lower() or text_len < WEAK_THIN_CHARS):
+        return Detection(Verdict.BLOCKED, "503 from edge")
+    if status is not None and status >= 400:
+        # 404/410/5xx are real errors, not bot walls: don't escalate to stealth for them.
+        return Detection(Verdict.EMPTY, f"http {status}")
+    if text_len < WEAK_THIN_CHARS:
+        for rx, reason in _WEAK_RE:
+            if rx.search(html):
+                return Detection(Verdict.BLOCKED, reason)
+
+    if not rendered and (_JS_SHELL_MARKERS.search(html) or _SPA_ROOT.search(html)) and text_len < 2_000:
+        return Detection(Verdict.NEEDS_JS, "javascript shell")
+    if text_len < MIN_TEXT_CHARS:
+        return Detection(Verdict.EMPTY if rendered else Verdict.NEEDS_JS, f"thin page ({text_len} chars of text)")
+    if expected_hits == 0:
+        return Detection(Verdict.EMPTY if rendered else Verdict.NEEDS_JS, "selectors matched nothing")
+    return Detection(Verdict.OK, "ok")

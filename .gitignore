@@ -1,3 +1,11 @@
 node_modules/
 dist/
 .env
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.carstat/
+spike-results/*.html

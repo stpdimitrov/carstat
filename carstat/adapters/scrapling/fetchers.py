@@ -1,0 +1,118 @@
+"""Scrapling adapters: HTTP (Fetcher), BROWSER and STEALTH (StealthyFetcher).
+
+Scrapling 0.5 removed DynamicFetcher: StealthyFetcher is its only browser fetcher. BROWSER = StealthyFetcher
+with defaults (renders JS); STEALTH = the same plus solve_cloudflare, canvas noise,
+WebRTC lock and a Google referer.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from carstat.config import Settings
+from carstat.core.block_detector import Verdict, detect
+from carstat.core.models import AdapterResult, FetchRequest, Outcome, Route
+from carstat.core.router.profiles import SiteProfile
+from carstat.extract.html import extract_page
+
+_VERDICT_TO_OUTCOME = {
+    Verdict.OK: Outcome.OK,
+    Verdict.BLOCKED: Outcome.BLOCKED,
+    Verdict.NEEDS_JS: Outcome.NEEDS_JS,
+    Verdict.EMPTY: Outcome.EMPTY,
+}
+
+
+def _selectors(req: FetchRequest, profile: SiteProfile | None) -> dict[str, str]:
+    return req.selectors or (profile.selectors if profile else {})
+
+
+class _ScraplingBase:
+    route: Route
+    rendered = False
+
+    def __init__(self, settings: Settings) -> None:
+        self.s = settings
+
+    def skip_reason(self, req: FetchRequest, profile: SiteProfile | None) -> str | None:
+        return None if req.url else "needs a URL"
+
+    def _selector_config(self, url: str) -> dict[str, Any]:
+        return {"adaptive": True, "storage_args": {"storage_file": str(self.s.adaptive_db), "url": url}}
+
+    async def _get(self, req: FetchRequest) -> Any:
+        raise NotImplementedError
+
+    async def run(self, req: FetchRequest, profile: SiteProfile | None) -> AdapterResult:
+        assert req.url
+        try:
+            page = await self._get(req)
+        except Exception as e:
+            return AdapterResult(outcome=Outcome.FAILED, detail=f"{type(e).__name__}: {e}"[:500])
+        body: bytes = page.body or b""
+        headers = {str(k): str(v) for k, v in (page.headers or {}).items()}
+        data, hits = extract_page(page, _selectors(req, profile))
+        d = detect(page.status, body, headers, rendered=self.rendered, expected_hits=hits)
+        return AdapterResult(
+            outcome=_VERDICT_TO_OUTCOME[d.verdict],
+            detail=d.reason,
+            status_code=page.status,
+            final_url=str(page.url),
+            content_type=headers.get("content-type") or headers.get("Content-Type"),
+            raw=body,
+            data=data,
+        )
+
+
+class HttpAdapter(_ScraplingBase):
+    route = Route.HTTP
+
+    async def _get(self, req: FetchRequest) -> Any:
+        from scrapling.fetchers import AsyncFetcher
+
+        assert req.url
+        return await AsyncFetcher.get(
+            req.url,
+            impersonate="chrome",
+            stealthy_headers=True,
+            timeout=self.s.http_timeout_s,
+            proxy=self.s.proxy,
+            retries=1,
+            selector_config=self._selector_config(req.url),
+        )
+
+
+class BrowserAdapter(_ScraplingBase):
+    route = Route.BROWSER
+    rendered = True
+
+    def _browser_kwargs(self, req: FetchRequest) -> dict[str, Any]:
+        assert req.url
+        kw: dict[str, Any] = {
+            "headless": self.s.headless,
+            "network_idle": True,
+            "timeout": self.s.browser_timeout_ms,
+            "selector_config": self._selector_config(req.url),
+        }
+        if req.wait_selector:
+            kw["wait_selector"] = req.wait_selector
+        if self.s.proxy:
+            kw["proxy"] = self.s.proxy
+        return kw
+
+    async def _get(self, req: FetchRequest) -> Any:
+        from scrapling.fetchers import StealthyFetcher
+
+        assert req.url
+        return await StealthyFetcher.async_fetch(req.url, **self._browser_kwargs(req))
+
+
+class StealthAdapter(BrowserAdapter):
+    route = Route.STEALTH
+
+    def _browser_kwargs(self, req: FetchRequest) -> dict[str, Any]:
+        kw = super()._browser_kwargs(req)
+        kw.update(solve_cloudflare=True, hide_canvas=True, block_webrtc=True, google_search=True)
+        # solve_cloudflare needs time for the challenge round-trips
+        kw["timeout"] = max(kw["timeout"], 90_000)
+        return kw
