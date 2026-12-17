@@ -138,9 +138,9 @@ SALES = "<div class='list'>" + "".join(_ad(i, f"Продава мезонет С
 
 
 class EstateSite(Site):
-    def __init__(self):
+    def __init__(self, home=RE_HOME):
         super().__init__()
-        self.urls = []
+        self.urls, self.home = [], home
 
     async def run(self, req, profile):
         from carstat.extract.items import extract_items
@@ -151,7 +151,7 @@ class EstateSite(Site):
             "https://re.example/search/kupuva/find?q=%D0%BC%D0%B5%D0%B7%D0%BE%D0%BD%D0%B5%D1%82": WANTED,
             "https://re.example/obiavi/prodazhbi/grad-sofiya/mezonet": SALES,
         }
-        body = pages.get(req.url, RE_HOME)
+        body = pages.get(req.url, self.home)
         final = req.url if req.url in pages else "https://re.example/"
         data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, final)}
         return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=final, status_code=200)
@@ -166,5 +166,14 @@ async def test_category_link_beats_a_side_search_page_and_a_stray_match_is_not_a
     r = Router([Catalog(), site], store)
     res, url = await ss.fetch(r, FetchRequest(site="re.example", query="мезонет"))
     assert res.status == JobStatus.DONE and url == "https://re.example/obiavi/prodazhbi/grad-sofiya/mezonet"
-    assert len(res.data["items"]) == 6 and "1/5 items name the words" in res.meta["site_search"]
+    assert len(res.data["items"]) == 6 and "browsed" in res.meta["site_search"]
     assert (await store.get("re.example")).search_form_page is None  # the wanted-ads form is forgotten
+    assert not any("kupuva/find" in u for u in site.urls)  # a free-text side form waits for category links
+
+
+async def test_a_form_whose_results_mostly_miss_the_words_is_not_a_result():
+    site = EstateSite(home="<html><body><a href='/search/kupuva'>Търсене Купува</a></body></html>")
+    r = Router([Catalog(), site], MemoryProfileStore())
+    res, url = await ss.fetch(r, FetchRequest(site="re.example", query="мезонет"))
+    assert res.status == JobStatus.NEEDS_HUMAN and url is None
+    assert "1/5 items name the words" in res.meta["site_search"]
