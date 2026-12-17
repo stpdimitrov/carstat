@@ -28,7 +28,8 @@ from lxml import html as lxml_html
 
 MIN_ITEMS = 3
 MAX_ITEMS = 200
-_SKIP_ANCESTORS = {"nav", "header", "footer", "aside", "form", "select", "noscript"}
+# no "form": many listings sit inside one (compare / mark checkboxes on every entry)
+_SKIP_ANCESTORS = {"nav", "header", "footer", "aside", "select", "noscript"}
 _SKIP_HINT = re.compile(r"\b(?:nav|menu|breadcrumb|footer|header|pagination|pager|tabs?|social|share|cookie)\b", re.I)
 _DROP = ("script", "style", "noscript", "template", "svg")
 _WS = re.compile(r"\s+")
@@ -84,6 +85,8 @@ def _best_group(doc: Any) -> list[Any]:
         groups: dict[tuple[str, str], list[Any]] = defaultdict(list)
         for k in kids:
             groups[_sig(k)].append(k)
+            for c in set((k.get("class") or "").split()):
+                groups[(k.tag, "." + c)].append(k)  # share one class ("item" in "item top" / "item")
         for (tag, _cls), members in groups.items():
             if len(members) < MIN_ITEMS or tag in ("option", "br", "script", "style", "head", "meta", "link"):
                 continue

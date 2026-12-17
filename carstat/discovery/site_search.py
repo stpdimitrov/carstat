@@ -380,7 +380,7 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
         return _json_total(res), None
     assert req.site and req.query
     f = merge(parse(clean_query(req.query)), req.filters)
-    words = " ".join(f.words) or clean_query(req.query)
+    words = f.text or " ".join(f.words) or clean_query(req.query)
     # api-anything first; a miss here says nothing about the site's pages, so it isn't recorded
     first = await router.fetch(req.model_copy(update={"query": words, "record_failure": False}))
     if first.status in (JobStatus.DONE, JobStatus.ESCALATE):
@@ -499,6 +499,20 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             page, base, used, remaining = res, str(res.meta.get("final_url") or url), url, remaining - hit
             if not remaining:
                 break
+        if used is not None and remaining:
+            # the narrower page is often the browsed path + the words left (/makes/acme -> /makes/acme/540)
+            def named(r: FetchResult) -> int:
+                return sum(item_matches(i, Filters(words=f.words)) for i in _items_of(r) or [])
+
+            deeper = used.rstrip("/") + "/" + "/".join(quote_plus(w) for w in sorted(remaining, key=words.lower().find))
+            res = await router.fetch(page_req.model_copy(update={"url": deeper}))
+            if res.status == JobStatus.ESCALATE:
+                return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+            if _listing(res, deeper, home, 1) and named(res) > named(page):
+                attempts.extend(page.attempts)
+                page, used, remaining = res, deeper, set()
+            else:
+                attempts.extend(res.attempts)
         if used is not None:
             return await finish(page, used, f"browsed {used}", remaining)
 

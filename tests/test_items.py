@@ -114,3 +114,16 @@ async def test_stealth_reopens_target_when_challenge_lands_on_home(monkeypatch):
     target = "https://a.example/?do=search&story=x"
     res = await StealthAdapter(Settings(), pool).run(FetchRequest(url=target), None)  # type: ignore[arg-type]
     assert pool.calls == [target, target] and res.final_url == target
+
+
+def test_items_inside_a_form_and_with_mixed_classes():
+    from carstat.extract.items import extract_items
+
+    rows = "".join(
+        f'<div class="item{" TOP" if i < 2 else ""}"><a href="/ad-{i}">Acme 540 number {i}</a>'
+        f"<div>{i}9 900 € · {2018 + i} · mark <input type=checkbox name=m{i}></div></div>"
+        for i in range(5)
+    )
+    page = f"<html><body><form name='list'>{rows}</form></body></html>"
+    items = extract_items(page, "https://x.example/")
+    assert [i["url"] for i in items] == [f"https://x.example/ad-{i}" for i in range(5)]
