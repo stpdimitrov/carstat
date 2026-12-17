@@ -252,3 +252,30 @@ async def test_catalog_asked_once():
     r = Router([CountingCatalog(), LotsSite()], MemoryProfileStore())
     await ss.fetch(r, FetchRequest(site="lots.example", query="acme"))
     assert calls == ["acme"]
+
+
+async def test_browsed_category_pages_are_followed_before_narrowing():
+    pages = {
+        "https://lots.example/acme/": ACME.replace("</body>", '<a rel="next" href="/acme/page/2/">next</a></body>'),
+        "https://lots.example/acme/page/2/": ACME.replace("550", "650")
+        .replace("551", "560")
+        .replace("552", "570")
+        .replace("553", "550")
+        .replace("/acme/x/", "/acme/y/"),
+    }
+
+    class Paged(LotsSite):
+        async def run(self, req, profile):
+            from carstat.extract.items import extract_items
+
+            if req.url not in pages:
+                return await super().run(req, profile)
+            body = pages[req.url]
+            data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, req.url)}
+            return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=req.url, status_code=200)
+
+    store = MemoryProfileStore()
+    await store.put(SiteProfile(domain="lots.example", search_url_unusable=True))
+    res, url = await ss.fetch(Router([Catalog(), Paged()], store), FetchRequest(site="lots.example", query="Acme 550"))
+    assert url == "https://lots.example/acme/" and len(res.meta["pages"]) == 2
+    assert sorted(i["title"] for i in res.data["items"]) == ["Acme Blue lamp 550", "Acme Green lamp 550"]

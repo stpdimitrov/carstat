@@ -138,6 +138,12 @@ query (e.g. `/acme/` then `/acme/blue-lamp/`) and keeps only listed items that m
 If nothing matches, the job ends `needs_human` with no records: the front page is never stored as a search
 result. A `url` with spaces is rejected with a hint. A page the site answers with 404/410 ends as `not_found`.
 
+**Listing pages.** A result page that lists items is followed to its next pages (`<link rel="next">`, a
+"Next"/&raquo; link, or the numbered link for page N+1 in a pager), up to `max_pages` (default 10, API/UI field,
+CLI `--pages`). Items from every page are merged into one result (deduplicated by URL), and narrowing by the
+query's leftover words runs over all pages. It stops early on a failed page, a bounce to the front page, a
+repeated page or a page with no new items; `stats.pagination` says how far it went.
+
 ## Ops
 
 **Schedules.** `POST /v1/schedules {"name": "lamps", "cron": "0 */6 * * *", "job": {...same body as /v1/jobs}}`.

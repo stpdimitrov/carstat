@@ -93,6 +93,8 @@ async def execute_job(
             source = _source(req, res)
             raw = await repo.save_raw(s, job, res, source)
             stats: dict[str, Any] = {"site_search": res.meta["site_search"]} if res.meta.get("site_search") else {}
+            if res.meta.get("pagination"):
+                stats["pagination"] = res.meta["pagination"]
             if res.data is not None and res.status == JobStatus.DONE:
                 rows = normalize(
                     res.data,

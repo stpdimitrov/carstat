@@ -25,6 +25,7 @@ class JobIn(BaseModel):
     op_args: dict[str, Any] | None = None
     learn: LearnSpec | None = None
     max_route: str = Field(default="stealth", description=f"highest rung: {ROUTE_NAMES}")
+    max_pages: int = Field(default=10, ge=1, le=200, description="listing pages to follow (next-page links)")
     webhook_url: AnyHttpUrl | None = None
 
     @field_validator("site", mode="before")

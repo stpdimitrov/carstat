@@ -22,6 +22,7 @@ from lxml import html as lxml_html
 
 from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus
 from carstat.core.router import Router
+from carstat.discovery.pagination import paginate
 
 log = logging.getLogger("carstat.site_search")
 
@@ -251,6 +252,11 @@ def _keep_matching(res: FetchResult, words: set[str]) -> tuple[FetchResult, str]
     ), f"; kept {len(keep)}/{len(items)} items matching {' '.join(sorted(words))}"
 
 
+async def _pages(router: Router, req: FetchRequest, res: FetchResult, url: str) -> FetchResult:
+    """Follow the listing's next pages (req.max_pages) and add a note on how far it went."""
+    return await paginate(router, req, res, url, max_pages=req.max_pages)
+
+
 async def _home(router: Router, req: FetchRequest, domain: str) -> FetchResult:
     return await router.fetch(req.model_copy(update={"url": f"https://{domain}/", "query": None, "selectors": {}}))
 
@@ -266,7 +272,8 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
     Returns (result, page used or None). ESCALATE bubbles up so the browser pool resolves again.
     """
     if not wants_site_search(req):
-        return await router.fetch(req), None
+        res = await router.fetch(req)
+        return (await _pages(router, req, res, req.url) if req.url else res), None
     # api-anything first; a miss here says nothing about the site's pages, so it isn't recorded
     first = await router.fetch(req.model_copy(update={"record_failure": False}))
     if first.status in (JobStatus.DONE, JobStatus.ESCALATE):
@@ -306,7 +313,7 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
         if res.status == JobStatus.ESCALATE:
             return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
         if res.status == JobStatus.DONE and not landed_on_home(res, url, home):
-            return done(res, url, url)
+            return done(await _pages(router, page_req, res, url), url, url)
         attempts.extend(res.attempts)
         if res.status == JobStatus.DONE:  # bounced to the front page (e.g. a search box behind a bot check)
             notes.append(f"search page {url} returned the home page")
@@ -337,7 +344,7 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             if not remaining:
                 break
         if used is not None:
-            narrowed, how = _keep_matching(page, remaining)
+            narrowed, how = _keep_matching(await _pages(router, page_req, page, used), remaining)
             return done(narrowed, used, f"{'; '.join(notes) + '; ' if notes else ''}browsed {used}{how}")
         notes.append(f"no link on https://{domain}/ names {' '.join(_tokens(req.query))}")
     elif h.status != JobStatus.DONE:

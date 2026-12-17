@@ -57,6 +57,8 @@ class FetchRequest(BaseModel):
     selectors: dict[str, str] = Field(default_factory=dict)  # name -> css, for HTML routes
     wait_selector: str | None = None
     start_route: Route | None = None  # force a start rung (debug)
+    # Listing pages: follow the site's next-page links up to this many pages, items merged into one result.
+    max_pages: int = Field(default=10, ge=1, le=200)
     max_route: Route = Route.STEALTH  # caller's ceiling: rungs above it never run for this request
     # Set by the worker pool, never stored: rungs above it escalate to a heavier pool (ESCALATE + next_route).
     pool_max: Route | None = Field(default=None, exclude=True)
