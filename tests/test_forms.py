@@ -126,10 +126,15 @@ RE_HOME = (
     "<p>Наеми: <a href='/obiavi/naemi/grad-sofiya/mezonet'>Мезонети</a></p></body></html>"
 )
 WANTED_FORM = "<form action='/search/kupuva/find'><input name='q' placeholder='Търсене'></form>"
-WANTED = "<div class='list'>" + "".join(
-    _ad(i, t) for i, t in enumerate(["Купува мезонет", "Купува къща", "Купува офис", "Купува гараж", "Купува парцел"])
-) + "</div>"
-SALES = "<div class='list'>" + "".join(_ad(i, f"Продава МЕЗОНЕТ София {i}") for i in range(6)) + "</div>"
+WANTED = (
+    "<div class='list'>"
+    + "".join(
+        _ad(i, t)
+        for i, t in enumerate(["Купува мезонет", "Купува къща", "Купува офис", "Купува гараж", "Купува парцел"])
+    )
+    + "</div>"
+)
+SALES = "<div class='list'>" + "".join(_ad(i, f"Продава мезонет София {i}") for i in range(6)) + "</div>"
 
 
 class EstateSite(Site):
