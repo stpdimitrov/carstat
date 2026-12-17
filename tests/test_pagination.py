@@ -63,14 +63,14 @@ async def test_follows_pages_and_merges_items():
     site = Pages(last=4)
     res, _ = await ss.fetch(Router([site], MemoryProfileStore()), FetchRequest(url="https://s.example/acme/"))
     assert res.status == JobStatus.DONE and len(res.data["items"]) == 12
-    assert len(res.meta["pages"]) == 4 and "no next page" in res.meta["pagination"]
+    assert len(res.meta["pages"]) == 4 and "reached the last page" in res.meta["pagination"]
 
 
 async def test_max_pages_caps_and_one_page_means_no_paging():
     site = Pages(last=9)
     r = Router([site], MemoryProfileStore())
     res, _ = await ss.fetch(r, FetchRequest(url="https://s.example/acme/", max_pages=3))
-    assert len(res.data["items"]) == 9 and "max_pages=3" in res.meta["pagination"]
+    assert len(res.data["items"]) == 9 and "stopped at 3 pages" in res.meta["pagination"]
     site.urls.clear()
     res, _ = await ss.fetch(r, FetchRequest(url="https://s.example/acme/", max_pages=1))
     assert site.urls == ["https://s.example/acme/"] and "pages" not in res.meta
@@ -80,3 +80,37 @@ async def test_stops_when_a_page_adds_nothing_new():
     site = Pages(last=9, repeat_after=2)
     res, _ = await ss.fetch(Router([site], MemoryProfileStore()), FetchRequest(url="https://s.example/acme/"))
     assert len(res.data["items"]) == 6 and "repeated an earlier page" in res.meta["pagination"]
+
+
+def test_total_pages_from_pager_text_and_counts():
+    from carstat.discovery.pagination import detect_total_pages, json_total
+
+    assert detect_total_pages(listing(1, 7), "https://s.example/acme/") == (7, "pager")
+    gap = (
+        '<div class="pagination"><a href="/l?page=2">2</a> <a href="/l?page=3">3</a> ... '
+        '<a href="/l?page=48">Last</a></div>'
+    )
+    assert detect_total_pages(gap, "https://s.example/l")[0] == 48
+    assert detect_total_pages("<p>Page 1 of 12</p>", "https://s.example/l")[0] == 12
+    assert detect_total_pages("<p>Showing 1-20 of 1,234 results</p>", "https://s.example/l", 20) == (
+        62,
+        "1234 results / 20 per page",
+    )
+    assert detect_total_pages("<p>just one page</p>", "https://s.example/l", 20) == (None, "")
+    assert json_total({"data": [], "meta": {"total": 340, "total_pages": 17}}) == {"total": 340, "total_pages": 17}
+
+
+async def test_all_pages_mode_uses_detected_total_and_cap():
+    site = Pages(last=6)
+    r = Router([site], MemoryProfileStore())
+    res, _ = await ss.fetch(r, FetchRequest(url="https://s.example/acme/", max_pages=0))
+    assert len(res.meta["pages"]) == 6 and res.meta["total_pages"] == 6
+    assert res.meta["pagination"].startswith("site shows 6 pages (pager)")
+    from carstat.discovery.pagination import paginate
+
+    site.urls.clear()
+    first = await r.fetch(FetchRequest(url="https://s.example/acme/"))
+    capped = await paginate(
+        r, FetchRequest(url="https://s.example/acme/"), first, "https://s.example/acme/", max_pages=0, cap=2
+    )
+    assert len(capped.meta["pages"]) == 2 and "capped at 2" in capped.meta["pagination"]

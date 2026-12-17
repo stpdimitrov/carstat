@@ -139,8 +139,11 @@ If nothing matches, the job ends `needs_human` with no records: the front page i
 result. A `url` with spaces is rejected with a hint. A page the site answers with 404/410 ends as `not_found`.
 
 **Listing pages.** A result page that lists items is followed to its next pages (`<link rel="next">`, a
-"Next"/&raquo; link, or the numbered link for page N+1 in a pager), up to `max_pages` (default 10, API/UI field,
-CLI `--pages`). Items from every page are merged into one result (deduplicated by URL), and narrowing by the
+"Next"/&raquo; link, or the numbered link for page N+1 in a pager), up to `max_pages` (API/UI field, CLI `--pages`).
+The default `0` means all: page 1 is read for the page count (highest number in the pager or a "Last" link,
+"page 1 of N", or "N results" / items per page), capped by `CARSTAT_MAX_PAGES_CAP` (default 100); with no count
+shown it follows next links up to the cap. `stats.total_pages` and `stats.pages_scraped` report both. An API
+answer through api-anything that carries `total` / `total_pages` fields gets them in its stats too. Items from every page are merged into one result (deduplicated by URL), and narrowing by the
 query's leftover words runs over all pages. It stops early on a failed page, a bounce to the front page, a
 repeated page or a page with no new items; `stats.pagination` says how far it went.
 

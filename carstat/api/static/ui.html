@@ -81,11 +81,11 @@ const views = {
       <input name="site" placeholder="site (optional)" size="16">
       <input name="schema" placeholder="schema (auto)" size="12">
       <select name="max_route">${["stealth","browser","http","learn","catalog"].map((r) => `<option>${r}</option>`).join("")}</select>
-      <input name="max_pages" type="number" min="1" max="200" value="10" title="pages to follow" style="width:4em">
+      <select name="max_pages" title="result pages to follow">${[["0","all pages"],["1","1 page"],["3","3 pages"],["10","10 pages"],["50","50 pages"]].map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select>
       <button class="b">Queue job</button></form><div id="out"></div><div id="list"></div><div id="detail"></div>`;
     $("#nj").onsubmit = async (ev) => {
       ev.preventDefault();
-      const f = formJSON(ev.target), body = { max_route: f.max_route, max_pages: Number(f.max_pages) || 10, ...splitTarget(f.target) };
+      const f = formJSON(ev.target), body = { max_route: f.max_route, max_pages: Number(f.max_pages) || 0, ...splitTarget(f.target) };
       if (f.site) body.site = f.site.trim().replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/.*$/, "");
       if (f.schema) body.schema = f.schema;
       try { const j = await api("/v1/jobs", { method: "POST", body: JSON.stringify(body) }); $("#out").innerHTML = `<p class="muted">queued ${esc(j.id)}: ${esc(body.url || (body.site ? `search ${body.site} for “${body.query}”` : `“${body.query}”`))}</p>`; list(); }

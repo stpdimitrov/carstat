@@ -58,7 +58,8 @@ class FetchRequest(BaseModel):
     wait_selector: str | None = None
     start_route: Route | None = None  # force a start rung (debug)
     # Listing pages: follow the site's next-page links up to this many pages, items merged into one result.
-    max_pages: int = Field(default=10, ge=1, le=200)
+    # 0 = all: the total read from page 1 (pager, "page X of Y", result count), capped by CARSTAT_MAX_PAGES_CAP.
+    max_pages: int = Field(default=0, ge=0, le=1000)
     max_route: Route = Route.STEALTH  # caller's ceiling: rungs above it never run for this request
     # Set by the worker pool, never stored: rungs above it escalate to a heavier pool (ESCALATE + next_route).
     pool_max: Route | None = Field(default=None, exclude=True)

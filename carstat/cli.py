@@ -54,7 +54,7 @@ def main(verbose: bool) -> None:
 @click.option("--learn", "learn_json", help='JSON LearnSpec: {"trigger":..,"args":..,"args2":..,"args3":..}.')
 @click.option("--start", type=click.Choice(ROUTES), help="Force the first rung.")
 @click.option("--max", "max_route", type=click.Choice(ROUTES), default="stealth", show_default=True)
-@click.option("--pages", "max_pages", type=int, default=10, show_default=True, help="Listing pages to follow.")
+@click.option("--pages", "max_pages", type=int, default=0, show_default=True, help="Listing pages; 0 = all.")
 @click.option("--save-raw", type=click.Path(path_type=Path), help="Write the raw body to this file.")
 @click.option("--schema", "schema_name", help="Normalize into this schema (default: auto-detect).")
 @click.option("--no-db", is_flag=True, help="Don't touch Postgres: JSON route memory, nothing stored.")

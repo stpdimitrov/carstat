@@ -20,9 +20,9 @@ from urllib.parse import quote_plus, urlencode, urljoin, urlsplit
 from lxml import etree
 from lxml import html as lxml_html
 
-from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus
+from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Route
 from carstat.core.router import Router
-from carstat.discovery.pagination import paginate
+from carstat.discovery.pagination import json_total, paginate
 
 log = logging.getLogger("carstat.site_search")
 
@@ -252,9 +252,22 @@ def _keep_matching(res: FetchResult, words: set[str]) -> tuple[FetchResult, str]
     ), f"; kept {len(keep)}/{len(items)} items matching {' '.join(sorted(words))}"
 
 
+def _json_total(res: FetchResult) -> FetchResult:
+    """An API answer (api-anything) that reports its own total: surface it in the job's stats."""
+    if res.status != JobStatus.DONE or res.route not in (Route.CATALOG, Route.LEARN):
+        return res
+    found = json_total(res.data)
+    if not found:
+        return res
+    note = ", ".join(f"{k}={v}" for k, v in found.items())
+    return res.model_copy(update={"meta": {**res.meta, "pagination": f"API reports {note}", **found}})
+
+
 async def _pages(router: Router, req: FetchRequest, res: FetchResult, url: str) -> FetchResult:
     """Follow the listing's next pages (req.max_pages) and add a note on how far it went."""
-    return await paginate(router, req, res, url, max_pages=req.max_pages)
+    from carstat.config import get_settings
+
+    return await paginate(router, req, res, url, max_pages=req.max_pages, cap=get_settings().max_pages_cap)
 
 
 async def _home(router: Router, req: FetchRequest, domain: str) -> FetchResult:
@@ -273,11 +286,13 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
     """
     if not wants_site_search(req):
         res = await router.fetch(req)
-        return (await _pages(router, req, res, req.url) if req.url else res), None
+        if req.url and res.raw is not None and res.route is not None and res.route >= Route.HTTP:
+            res = await _pages(router, req, res, req.url)
+        return _json_total(res), None
     # api-anything first; a miss here says nothing about the site's pages, so it isn't recorded
     first = await router.fetch(req.model_copy(update={"record_failure": False}))
     if first.status in (JobStatus.DONE, JobStatus.ESCALATE):
-        return first, None
+        return _json_total(first), None
     assert req.site and req.query
     domain = req.site.removeprefix("www.").strip("/")
     page_req = req.model_copy(update={"query": None})  # the catalog already had its turn
