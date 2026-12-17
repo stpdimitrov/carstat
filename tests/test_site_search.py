@@ -92,7 +92,7 @@ async def test_site_query_uses_search_form_and_remembers_it():
     assert p.search_url == "https://shop.example/search/?lang=en&q={query}" and p.failure_count == 0
     site.urls.clear()
     await ss.fetch(r, FetchRequest(site="shop.example", query="desk"))
-    assert site.urls == ["https://shop.example/search/?lang=en&q=desk"]  # home page not fetched again
+    assert site.urls[0] == "https://shop.example/search/?lang=en&q=desk"  # straight to the saved search page
 
 
 async def test_saved_template_override_wins():
@@ -106,8 +106,9 @@ async def test_saved_template_override_wins():
 async def test_no_search_form_says_how_to_fix():
     r, _ = router({"https://shop.example/": "<html><body>" + "words " * 100 + "</body></html>"})
     res, url = await ss.fetch(r, FetchRequest(site="shop.example", query="lamp"))
-    assert res.status == JobStatus.NEEDS_HUMAN and url is None
-    assert "no search form found" in res.meta["site_search"] and "search_url" in res.meta["site_search"]
+    assert res.status == JobStatus.NEEDS_HUMAN and url is None and res.data is None
+    assert "no link on https://shop.example/ names lamp" in res.meta["site_search"]
+    assert "search_url" in res.meta["site_search"]
 
 
 async def test_catalog_miss_is_not_a_site_failure():
@@ -151,3 +152,130 @@ async def test_404_after_wall_ends_not_found():
 
     res = await Router([Http(), Stealth()], MemoryProfileStore()).fetch(FetchRequest(url="https://a.example/nope"))
     assert res.status == JobStatus.NOT_FOUND
+
+
+# ---- a site whose search box is guarded by a bot check (search bounces to the front page) -----------
+
+HOME_GUARDED = (
+    """<html><head><title>Front</title><link rel="canonical" href="https://lots.example/"></head><body>
+<nav><a href="/about">About</a></nav>
+<form action="/" method="get"><input type="hidden" name="do" value="search">
+  <input type="hidden" name="token2" value=""><input type="text" name="story" placeholder="Lot or code"></form>
+<div class="brands"><a href="/acme/">Acme</a> <a href="/zenith/">Zenith</a>
+  <a href="/acme/blue-lamp/">Acme Blue lamp</a></div>
+<div class="featured">"""
+    + "".join(
+        f'<div class="lot"><h3><a href="/other/{i}">Featured thing {i}</a></h3><p>Price: $ {i}00</p></div>'
+        for i in range(4)
+    )
+    + "</div></body></html>"
+)
+
+ACME = (
+    '<html><head><title>Acme</title></head><body><div class="list">'
+    + "".join(
+        f'<div class="lot"><h3><a href="/acme/x/{n}">Acme {name} lamp {n}</a></h3><p>Price: $ {n}</p></div>'
+        for n, name in [(550, "Blue"), (551, "Red"), (552, "Blue"), (553, "Green")]
+    )
+    + "</div></body></html>"
+)
+
+
+class LotsSite:
+    """Serves pages and runs the real extractor; the search URL redirects to the front page."""
+
+    route = Route.HTTP
+
+    def __init__(self):
+        self.urls = []
+
+    def skip_reason(self, req, profile):
+        return None if req.url else "needs a URL"
+
+    async def run(self, req, profile):
+        from carstat.extract.items import extract_items
+
+        self.urls.append(req.url)
+        final, body = {
+            "https://lots.example/": ("https://lots.example/", HOME_GUARDED),
+            "https://lots.example/acme/": ("https://lots.example/acme/", ACME),
+            "https://lots.example/acme/blue-lamp/": ("https://lots.example/acme/blue-lamp/", ACME),
+        }.get(req.url, ("https://lots.example/", HOME_GUARDED))  # anything else bounces to the front page
+        data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, final)}
+        return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=final, status_code=200)
+
+
+def test_guarded_search_form_is_not_used():
+    assert ss.find_search_template(HOME_GUARDED, "https://lots.example/") is None
+
+
+def test_query_links_rank_category_pages():
+    links = ss.find_query_links(HOME_GUARDED, "https://lots.example/", "acme blue")
+    assert links[0] == ("https://lots.example/acme/blue-lamp/", {"acme", "blue"})
+    assert ("https://lots.example/acme/", {"acme"}) in links
+
+
+async def test_search_bouncing_to_home_falls_back_to_category_and_narrows():
+    store = MemoryProfileStore()
+    bad = "https://lots.example/?do=search&amp;token2=&amp;story={query}"  # what an older build saved
+    await store.put(SiteProfile(domain="lots.example", search_url=bad))
+    site = LotsSite()
+    r = Router([Catalog(), site], store)
+    res, url = await ss.fetch(r, FetchRequest(site="lots.example", query="search for Acme 550"))
+    assert res.status == JobStatus.DONE and url == "https://lots.example/acme/"
+    assert [i["title"] for i in res.data["items"]] == ["Acme Blue lamp 550"]  # narrowed by the leftover word
+    assert "returned the home page" in res.meta["site_search"] and "kept 1/4" in res.meta["site_search"]
+    p = await store.get("lots.example")
+    assert p.search_url_unusable
+    site.urls.clear()
+    await ss.fetch(r, FetchRequest(site="lots.example", query="Acme 551"))
+    assert "https://lots.example/?do=search" not in " ".join(site.urls)  # bounced search not retried
+
+
+async def test_front_page_is_never_the_answer_to_a_search():
+    store = MemoryProfileStore()
+    await store.put(SiteProfile(domain="lots.example", search_url="https://lots.example/?q={query}"))
+    r = Router([Catalog(), LotsSite()], store)
+    res, url = await ss.fetch(r, FetchRequest(site="lots.example", query="nothing here"))
+    assert res.status == JobStatus.NEEDS_HUMAN and res.data is None and url is None
+    assert "returned the home page" in res.meta["site_search"]
+
+
+async def test_catalog_asked_once():
+    calls = []
+
+    class CountingCatalog(Catalog):
+        async def run(self, req, profile):
+            calls.append(req.query)
+            return await super().run(req, profile)
+
+    r = Router([CountingCatalog(), LotsSite()], MemoryProfileStore())
+    await ss.fetch(r, FetchRequest(site="lots.example", query="acme"))
+    assert calls == ["acme"]
+
+
+async def test_browsed_category_pages_are_followed_before_narrowing():
+    pages = {
+        "https://lots.example/acme/": ACME.replace("</body>", '<a rel="next" href="/acme/page/2/">next</a></body>'),
+        "https://lots.example/acme/page/2/": ACME.replace("550", "650")
+        .replace("551", "560")
+        .replace("552", "570")
+        .replace("553", "550")
+        .replace("/acme/x/", "/acme/y/"),
+    }
+
+    class Paged(LotsSite):
+        async def run(self, req, profile):
+            from carstat.extract.items import extract_items
+
+            if req.url not in pages:
+                return await super().run(req, profile)
+            body = pages[req.url]
+            data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, req.url)}
+            return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=req.url, status_code=200)
+
+    store = MemoryProfileStore()
+    await store.put(SiteProfile(domain="lots.example", search_url_unusable=True))
+    res, url = await ss.fetch(Router([Catalog(), Paged()], store), FetchRequest(site="lots.example", query="Acme 550"))
+    assert url == "https://lots.example/acme/" and len(res.meta["pages"]) == 2
+    assert sorted(i["title"] for i in res.data["items"]) == ["Acme Blue lamp 550", "Acme Green lamp 550"]

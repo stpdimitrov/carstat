@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     # Browser sessions (cuts Cloudflare latency): warm browsers per site, persistent profiles
     browser_sessions: bool = True
     browser_max_sessions: int = 4  # per worker process, least recently used closes first
+    max_pages_cap: int = 100  # max_pages=0 ("all"): never follow more pages than this per job
     browser_session_idle_s: int = 600
 
     @property

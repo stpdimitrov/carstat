@@ -208,17 +208,22 @@ def _table_items(doc: Any, base: str) -> list[dict[str, Any]]:
     return best
 
 
+def decode_html(page: str | bytes) -> str:
+    """Bytes -> text by the page's meta charset (lxml would assume latin-1), without an XML declaration."""
+    if isinstance(page, str):
+        return page
+    m = _CHARSET.search(page[:4096])
+    enc = m.group(1).decode("ascii", "ignore") if m else "utf-8"
+    try:
+        text = page.decode(enc, "replace")
+    except LookupError:
+        text = page.decode("utf-8", "replace")
+    return _XML_DECL.sub("", text, count=1)
+
+
 def extract_items(page_html: str | bytes, base_url: str) -> list[dict[str, Any]]:
     """Repeated items on a page ([] when the page isn't a list)."""
-    if isinstance(page_html, bytes):  # lxml assumes latin-1 for bytes without a meta charset
-        raw = page_html
-        m = _CHARSET.search(raw[:4096])
-        enc = m.group(1).decode("ascii", "ignore") if m else "utf-8"
-        try:
-            text = raw.decode(enc, "replace")
-        except LookupError:
-            text = raw.decode("utf-8", "replace")
-        page_html = _XML_DECL.sub("", text, count=1)
+    page_html = decode_html(page_html)
     try:
         doc = lxml_html.fromstring(page_html)
     except (ValueError, etree.ParserError):

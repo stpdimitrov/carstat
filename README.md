@@ -131,7 +131,32 @@ the site's home page (through the same http -> browser -> stealth ladder), finds
 (schema.org SearchAction or a GET search form), saves that template on the site profile, and fetches the
 results page. If a site searches only through JavaScript, set the template yourself:
 `PATCH /v1/sites/shop.example {"search_url": "https://shop.example/search?q={query}"}`.
-A `url` with spaces is rejected with a hint. A page the site answers with 404/410 ends as `not_found`.
+Forms guarded by a captcha/token field are skipped (Carstat never solves those). If the search page bounces
+back to the home page, the template is marked unusable (`search_url_unusable`, cleared when you PATCH a new
+`search_url`) and Carstat browses instead: it follows up to two same-site links whose path or text names the
+query (e.g. `/acme/` then `/acme/blue-lamp/`) and keeps only listed items that mention the rest of the query.
+If nothing matches, the job ends `needs_human` with no records: the front page is never stored as a search
+result. A `url` with spaces is rejected with a hint. A page the site answers with 404/410 ends as `not_found`.
+
+**Words and filters.** The query is split into words and ranges: `acme 540 from 2024 to 2024`,
+`blue lamp 2019-2021 under 500`, `since 2018`, `2020+`, `between 10 and 20`, `от 2020 до 2022`. 4-digit 1900..2100
+numbers are years, other ranges are prices; numbers that are part of a name (540) stay words. Only the words go to
+the site (search box, link and path matching). Every page of the listing is then filtered: words softly (all kept
+if no item names them), ranges strictly (an item's year comes from its title/fields, else the first year in its
+text). Nothing in range ends `no_data`, never with unrelated items. Explicit `"filters": {"words": [...],
+"year_min": 2024, "year_max": 2024, "price_min": .., "price_max": ..}` on a job win over the parsed text, and
+also work on plain `url` jobs. Links to single entries (a page's own listed items, or paths with a long id) are
+never browsed as a search result; when no link names the words, Carstat tries listing paths built like the
+site's own (`/<section>/<sub>/<word>/<word>`, sections taken from the home page's links).
+
+**Listing pages.** A result page that lists items is followed to its next pages (`<link rel="next">`, a
+"Next"/&raquo; link, or the numbered link for page N+1 in a pager), up to `max_pages` (API/UI field, CLI `--pages`).
+The default `0` means all: page 1 is read for the page count (highest number in the pager or a "Last" link,
+"page 1 of N", or "N results" / items per page), capped by `CARSTAT_MAX_PAGES_CAP` (default 100); with no count
+shown it follows next links up to the cap. `stats.total_pages` and `stats.pages_scraped` report both. An API
+answer through api-anything that carries `total` / `total_pages` fields gets them in its stats too. Items from every page are merged into one result (deduplicated by URL), and narrowing by the
+query's leftover words runs over all pages. It stops early on a failed page, a bounce to the front page, a
+repeated page or a page with no new items; `stats.pagination` says how far it went.
 
 ## Ops
 

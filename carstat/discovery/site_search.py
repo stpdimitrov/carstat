@@ -20,8 +20,11 @@ from urllib.parse import quote_plus, urlencode, urljoin, urlsplit
 from lxml import etree
 from lxml import html as lxml_html
 
-from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus
+from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Route
 from carstat.core.router import Router
+from carstat.discovery.pagination import json_total, paginate
+from carstat.discovery.query import Filters, item_matches, merge, parse
+from carstat.extract.items import decode_html, extract_items
 
 log = logging.getLogger("carstat.site_search")
 
@@ -30,6 +33,7 @@ _SEARCH_NAMES = {
     "q", "query", "s", "search", "searchtext", "search_text", "search_query", "keyword", "keywords", "k", "kw",
     "term", "terms", "text", "w", "find", "searchterm", "search_term", "qs", "p",
 }  # fmt: skip
+_GUARD = re.compile(r"token|captcha|recaptcha|turnstile|hcaptcha", re.I)
 _LD = re.compile(r"<script[^>]+application/ld\+json[^>]*>(.*?)</script>", re.I | re.S)
 _FILLER = re.compile(r"^\s*(?:please\s+)?(?:search(?:\s+for)?|find|look\s+for|look\s+up)\s+", re.I)
 
@@ -130,6 +134,11 @@ def _form_template(page: str, base_url: str) -> str | None:
         score += 2 if "search" in marks.lower() else 0
         if score < 2:
             continue
+        if any(
+            (i.get("type") or "").lower() == "hidden" and not i.get("value") and _GUARD.search(i.get("name") or "")
+            for i in inputs
+        ):
+            continue  # an empty token the page's script fills in (reCAPTCHA etc.): only a person can submit it
         fixed = {
             i.get("name"): i.get("value") or ""
             for i in inputs
@@ -160,54 +169,317 @@ def _merge(first: list[Attempt], *results: FetchResult) -> list[Attempt]:
     return out
 
 
-async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | None]:
-    """Run a site+query request: catalog first (api-anything), then the site's own search page.
+def _is_root(url: str | None) -> bool:
+    if not url:
+        return False
+    u = urlsplit(url)
+    return u.path in ("", "/") and not u.query
 
-    Returns (result, search_url used or None). ESCALATE results bubble up unchanged, so the job
-    continues on the browser pool and resolves again there.
+
+def _title(raw: bytes | None) -> str | None:
+    if not raw:
+        return None
+    m = re.search(rb"<title[^>]*>(.*?)</title>", raw[:200_000], re.I | re.S)
+    return html.unescape(m.group(1).decode("utf-8", "replace")).strip() if m else None
+
+
+def landed_on_home(res: FetchResult, requested: str, home: FetchResult | None) -> bool:
+    """Asked for a search/category page, got the site's front page back (redirect or same content)."""
+    if res.status != JobStatus.DONE or _is_root(requested):
+        return False
+    if _is_root(str(res.meta.get("final_url") or "")):
+        return True
+    if home is not None and home.raw and res.raw:
+        if home.raw == res.raw:
+            return True
+        canon = res.data.get("canonical") if isinstance(res.data, dict) else None
+        if _is_root(canon) and _title(home.raw) == _title(res.raw):
+            return True
+    return False
+
+
+_TOKEN = re.compile(r"[a-z0-9]+")
+_DETAIL_ID = re.compile(r"\d{6,}")  # a long id in the path: one entry, not a listing
+
+
+def _tokens(q: str) -> list[str]:
+    return [t for t in _TOKEN.findall(clean_query(q).lower()) if len(t) >= 2]
+
+
+def find_query_links(page: str | bytes, base_url: str, query: str) -> list[tuple[str, set[str]]]:
+    """Links on the page whose path segments or text name the query's words, best first.
+
+    The universal fallback when a site has no usable search box: most sites have category / brand /
+    topic pages (/acme/, /lamps/desk/, /tag/sqlite) that list exactly what a search would.
+    """
+    text = decode_html(page)
+    try:
+        doc = lxml_html.fromstring(text)
+    except (ValueError, etree.ParserError):
+        return []
+    want = _tokens(query)
+    host = urlsplit(base_url).hostname
+    # the page's own listed items are single entries (detail pages), not lists of what was asked for
+    entries = {i.get("url") for i in extract_items(text, base_url) if isinstance(i, dict)}
+    scored: dict[str, tuple[int, int, set[str]]] = {}
+    for a in doc.iter("a"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        url = urljoin(base_url, href).split("#")[0]
+        u = urlsplit(url)
+        if u.hostname != host or _is_root(url) or url in entries or _DETAIL_ID.search(u.path):
+            continue
+        words = set(_TOKEN.findall(u.path.lower())) | set(_TOKEN.findall((a.text_content() or "").lower()))
+        hit = {t for t in want if t in words}
+        if not hit:
+            continue
+        depth = len([p for p in u.path.split("/") if p])
+        prev = scored.get(url)
+        if prev is None or len(hit) > prev[0]:
+            scored[url] = (len(hit), depth, hit)
+    ranked = sorted(scored.items(), key=lambda kv: (-kv[1][0], kv[1][1], len(kv[0])))
+    return [(url, hit) for url, (_n, _d, hit) in ranked]
+
+
+def _items_of(res: FetchResult) -> list[Any] | None:
+    data = res.data if isinstance(res.data, dict) else None
+    items = data.get("items") if data else None
+    return items if isinstance(items, list) else None
+
+
+def apply_filters(res: FetchResult, f: Filters, words: set[str] | None = None) -> tuple[FetchResult, str]:
+    """Narrow listed items: words softly (kept all if no item names them), ranges strictly.
+
+    `words` defaults to f.words (a browsed category page already stands for the words it was found by).
+    """
+    items = _items_of(res)
+    words = set(f.words) if words is None else words
+    if items is None or (not words and not f.has_ranges):
+        return res, ""
+    assert isinstance(res.data, dict)
+    note = ""
+    keep = items
+    if words:
+        named = [i for i in keep if all(w in str(i).lower() for w in words)]
+        if named:
+            keep, note = named, f"; kept {len(named)}/{len(items)} items matching {' '.join(sorted(words))}"
+        else:
+            note = f"; no item mentions {' '.join(sorted(words))}, kept all {len(items)}"
+    if f.has_ranges:
+        before = len(keep)
+        ranged = Filters(**{**f.model_dump(), "words": []})
+        keep = [i for i in keep if item_matches(i, ranged)]
+        note += f"; {len(keep)}/{before} in {ranged.describe()}"
+        if not keep:
+            return res.model_copy(update={"status": JobStatus.NO_DATA, "data": None}), note
+    return res.model_copy(update={"data": {**res.data, "items": keep}}), note
+
+
+def _json_total(res: FetchResult) -> FetchResult:
+    """An API answer (api-anything) that reports its own total: surface it in the job's stats."""
+    if res.status != JobStatus.DONE or res.route not in (Route.CATALOG, Route.LEARN):
+        return res
+    found = json_total(res.data)
+    if not found:
+        return res
+    note = ", ".join(f"{k}={v}" for k, v in found.items())
+    return res.model_copy(update={"meta": {**res.meta, "pagination": f"API reports {note}", **found}})
+
+
+async def _pages(router: Router, req: FetchRequest, res: FetchResult, url: str) -> FetchResult:
+    """Follow the listing's next pages (req.max_pages) and add a note on how far it went."""
+    from carstat.config import get_settings
+
+    return await paginate(router, req, res, url, max_pages=req.max_pages, cap=get_settings().max_pages_cap)
+
+
+async def _home(router: Router, req: FetchRequest, domain: str) -> FetchResult:
+    return await router.fetch(req.model_copy(update={"url": f"https://{domain}/", "query": None, "selectors": {}}))
+
+
+def _listing(res: FetchResult, url: str, home: FetchResult | None, min_items: int = 2) -> bool:
+    items = _items_of(res)
+    return (
+        res.status == JobStatus.DONE and not landed_on_home(res, url, home) and items is not None
+        and len(items) >= min_items
+    )  # fmt: skip
+
+
+def guess_paths(page: str | bytes, base_url: str, words: list[str], limit: int = 2) -> list[str]:
+    """Listing URLs built the way the site builds its own: <section>/<word>/<word> (e.g. /shop/acme/550).
+
+    Sections come from the home page: the most common first path segment among its non-entry links
+    (/obiavi/..., /catalog/...), in page order. Only tried when nothing on the page links to the words.
+    """
+    text = decode_html(page)
+    try:
+        doc = lxml_html.fromstring(text)
+    except (ValueError, etree.ParserError):
+        return []
+    host = urlsplit(base_url).hostname
+    entries = {i.get("url") for i in extract_items(text, base_url) if isinstance(i, dict)}
+    paths: list[list[str]] = []
+    for a in doc.iter("a"):
+        url = urljoin(base_url, (a.get("href") or "").strip()).split("#")[0].split("?")[0]
+        u = urlsplit(url)
+        segs = [p for p in u.path.split("/") if p]
+        if u.hostname != host or not segs or url in entries or _DETAIL_ID.search(u.path) or len(segs) > 2:
+            continue
+        paths.append(segs)
+    multi = [p for p in paths if len(p) == 2]
+    if not multi:
+        return []
+    counts: dict[str, int] = {}
+    for p in multi:
+        counts[p[0]] = counts.get(p[0], 0) + 1
+    top = max(counts, key=lambda k: counts[k])
+    if counts[top] < 2:
+        return []
+    slug = "/".join(quote_plus(w) for w in words)
+    out: list[str] = []
+    for p in multi:
+        if p[0] == top and (cand := f"https://{host}/{p[0]}/{p[1]}/{slug}") not in out:
+            out.append(cand)
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | None]:
+    """Run a site+query request.
+
+    The query is split into words and filters (year/price ranges, see discovery.query); then:
+    1. api-anything (catalog/learn), once.
+    2. the site's search page (saved/found template) for the words, unless the site is known to bounce it.
+    3. the site's own links that name the words (category/brand/topic pages), up to two hops.
+    4. listing paths built like the site's own (<section>/<word>/<word>).
+    The listing found is followed through its pages, then narrowed by the words and filters.
+    A search that comes back as the front page is never reported as done.
+    Returns (result, page used or None). ESCALATE bubbles up so the browser pool resolves again.
     """
     if not wants_site_search(req):
-        return await router.fetch(req), None
-    # api-anything first; a miss here says nothing about the site's pages, so it isn't recorded
-    first = await router.fetch(req.model_copy(update={"record_failure": False}))
-    if first.status in (JobStatus.DONE, JobStatus.ESCALATE):
-        return first, None
+        res = await router.fetch(req)
+        if req.url and res.raw is not None and res.route is not None and res.route >= Route.HTTP:
+            res = await _pages(router, req, res, req.url)
+            if req.filters is not None:
+                res, how = apply_filters(res, req.filters)
+                if how:
+                    res = res.model_copy(update={"meta": {**res.meta, "filters": how.lstrip("; ")}})
+        return _json_total(res), None
     assert req.site and req.query
+    f = merge(parse(clean_query(req.query)), req.filters)
+    words = " ".join(f.words) or clean_query(req.query)
+    # api-anything first; a miss here says nothing about the site's pages, so it isn't recorded
+    first = await router.fetch(req.model_copy(update={"query": words, "record_failure": False}))
+    if first.status in (JobStatus.DONE, JobStatus.ESCALATE):
+        return _json_total(first), None
     domain = req.site.removeprefix("www.").strip("/")
+    page_req = req.model_copy(update={"query": None})  # the catalog already had its turn
+    attempts = list(first.attempts)
+    notes: list[str] = [f"looking for {f.describe()}"] if f.has_ranges else []
     profile = await router.profiles.get(domain)
-    template = profile.search_url if profile else None
+    template = profile.search_url if profile and not profile.search_url_unusable else None
     home: FetchResult | None = None
-    if not template:
-        home_req = req.model_copy(update={"url": f"https://{domain}/", "query": None, "selectors": {}})
-        home = await router.fetch(home_req)
-        if home.status == JobStatus.ESCALATE:
-            return home.model_copy(update={"attempts": _merge(first.attempts, home)}), None
-        if home.status == JobStatus.DONE and home.raw:
-            base = str(home.meta.get("final_url") or home_req.url)
-            template = find_search_template(home.raw, base)
+
+    def done(res: FetchResult, url: str | None, note: str) -> tuple[FetchResult, str | None]:
+        merged = attempts + list(res.attempts)
+        full = "; ".join([*notes, note]) if notes else note
+        return res.model_copy(update={"attempts": merged, "meta": {**res.meta, "site_search": full}}), url
+
+    async def finish(res: FetchResult, url: str, note: str, words_left: set[str]) -> tuple[FetchResult, str | None]:
+        res, how = apply_filters(await _pages(router, page_req, res, url), f, words_left)
+        return done(res, url, note + how)
+
+    async def get_home() -> FetchResult:
+        nonlocal home
+        if home is None:
+            home = await _home(router, req, domain)
+            attempts.extend(home.attempts)
+        return home
+
+    # -- 2. search page
+    if not template and not (profile and profile.search_url_unusable):
+        h = await get_home()
+        if h.status == JobStatus.ESCALATE:
+            return h.model_copy(update={"attempts": list(attempts)}), None
+        if h.status == JobStatus.DONE and h.raw:
+            template = find_search_template(h.raw, str(h.meta.get("final_url") or f"https://{domain}/"))
             if template:
-                profile = await router.profiles.get(domain)
-                if profile is not None:
-                    profile.search_url = template
-                    await router.profiles.put(profile)
-                log.info("search template found", extra={"site": domain, "template": template})
-        if not template:
-            why = (
-                f"no search form found on https://{domain}/"
-                if home.status == JobStatus.DONE
-                else f"home page of {domain} could not be fetched ({home.status.value})"
-            )
-            hint = f'set one: PATCH /v1/sites/{domain} {{"search_url": "https://{domain}/search?q={{query}}"}}'
-            base_res = home if home.status != JobStatus.DONE else first
-            return base_res.model_copy(
-                update={
-                    "status": JobStatus.NEEDS_HUMAN if home.status != JobStatus.NOT_FOUND else home.status,
-                    "attempts": _merge(first.attempts, home),
-                    "meta": {**base_res.meta, "site_search": f"{why}; {hint}"},
-                }
-            ), None
-    url = apply(template, req.query)
-    res = await router.fetch(req.model_copy(update={"url": url}))
-    extra = [home] if home else []
-    merged = _merge(first.attempts, *extra, res)
-    return res.model_copy(update={"attempts": merged, "meta": {**res.meta, "site_search": url}}), url
+                await _save(router, domain, search_url=template)
+    if template:
+        url = apply(template, words)
+        res = await router.fetch(page_req.model_copy(update={"url": url}))
+        if res.status == JobStatus.ESCALATE:
+            return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+        if res.status == JobStatus.DONE and not landed_on_home(res, url, home):
+            return await finish(res, url, url, set(f.words))
+        attempts.extend(res.attempts)
+        if res.status == JobStatus.DONE:  # bounced to the front page (e.g. a search box behind a bot check)
+            notes.append(f"search page {url} returned the home page")
+            await _save(router, domain, search_url_unusable=True)
+
+    # -- 3. the site's own links that name the words
+    h = await get_home()
+    if h.status == JobStatus.ESCALATE:
+        return h.model_copy(update={"attempts": list(attempts)}), None
+    if h.status == JobStatus.DONE and h.raw:
+        page, base = h, str(h.meta.get("final_url") or f"https://{domain}/")
+        remaining = set(_tokens(words))
+        used: str | None = None
+        for _hop in range(2):
+            links = [(u, hit) for u, hit in find_query_links(page.raw or b"", base, " ".join(remaining)) if u != used]
+            if not links:
+                break
+            url, hit = links[0]
+            res = await router.fetch(page_req.model_copy(update={"url": url}))
+            if res.status == JobStatus.ESCALATE:
+                return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+            if not _listing(res, url, home):
+                attempts.extend(res.attempts)
+                break
+            if used is not None:  # an earlier hop's page is replaced by a narrower one
+                attempts.extend(page.attempts)
+            page, base, used, remaining = res, str(res.meta.get("final_url") or url), url, remaining - hit
+            if not remaining:
+                break
+        if used is not None:
+            return await finish(page, used, f"browsed {used}", remaining)
+
+        # -- 4. listing paths built like the site's own
+        for url in guess_paths(h.raw, base, _tokens(words)):
+            res = await router.fetch(page_req.model_copy(update={"url": url}))
+            if res.status == JobStatus.ESCALATE:
+                return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+            attempts.extend(res.attempts)
+            items = _items_of(res) or []
+            if _listing(res, url, home, 1) and any(item_matches(i, Filters(words=f.words)) for i in items):
+                attempts[-len(res.attempts) :] = []  # finish() adds them back
+                return await finish(res, url, f"listing {url}", set(f.words))
+        notes.append(f"no link on https://{domain}/ names {' '.join(_tokens(words))}")
+    elif h.status != JobStatus.DONE:
+        notes.append(f"home page of {domain} could not be fetched ({h.status.value})")
+
+    hint = f'set a search or listing page: PATCH /v1/sites/{domain} {{"search_url": "https://{domain}/...{{query}}"}}'
+    base_res = home or first
+    status = JobStatus.NOT_FOUND if base_res.status == JobStatus.NOT_FOUND else JobStatus.NEEDS_HUMAN
+    return base_res.model_copy(
+        update={
+            "status": status,
+            "data": None,  # never store the front page as the answer to a search
+            "attempts": attempts,
+            "meta": {**base_res.meta, "site_search": "; ".join([*notes, hint])},
+        }
+    ), None
+
+
+async def _save(router: Router, domain: str, **changes: Any) -> None:
+    profile = await router.profiles.get(domain)
+    if profile is None:
+        from carstat.core.router.profiles import SiteProfile
+
+        profile = SiteProfile(domain=domain)
+    for k, v in changes.items():
+        setattr(profile, k, v)
+    await router.profiles.put(profile)
+    log.info("site search profile updated", extra={"site": domain, **changes})

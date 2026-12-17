@@ -54,6 +54,7 @@ def main(verbose: bool) -> None:
 @click.option("--learn", "learn_json", help='JSON LearnSpec: {"trigger":..,"args":..,"args2":..,"args3":..}.')
 @click.option("--start", type=click.Choice(ROUTES), help="Force the first rung.")
 @click.option("--max", "max_route", type=click.Choice(ROUTES), default="stealth", show_default=True)
+@click.option("--pages", "max_pages", type=int, default=0, show_default=True, help="Listing pages; 0 = all.")
 @click.option("--save-raw", type=click.Path(path_type=Path), help="Write the raw body to this file.")
 @click.option("--schema", "schema_name", help="Normalize into this schema (default: auto-detect).")
 @click.option("--no-db", is_flag=True, help="Don't touch Postgres: JSON route memory, nothing stored.")
@@ -68,6 +69,7 @@ def fetch(
     learn_json: str | None,
     start: str | None,
     max_route: str,
+    max_pages: int,
     save_raw: Path | None,
     schema_name: str | None,
     no_db: bool,
@@ -88,6 +90,7 @@ def fetch(
         wait_selector=wait_selector,
         start_route=Route[start.upper()] if start else None,
         max_route=Route[max_route.upper()],
+        max_pages=max_pages,
         schema=schema_name,
     )
 

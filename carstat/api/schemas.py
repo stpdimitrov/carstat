@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from carstat.core.models import LearnSpec, Route
+from carstat.discovery.query import Filters
 
 ROUTE_NAMES = [r.label for r in Route]
 
@@ -25,6 +26,8 @@ class JobIn(BaseModel):
     op_args: dict[str, Any] | None = None
     learn: LearnSpec | None = None
     max_route: str = Field(default="stealth", description=f"highest rung: {ROUTE_NAMES}")
+    filters: Filters | None = Field(default=None, description="words / year_min / year_max / price_min / price_max")
+    max_pages: int = Field(default=0, ge=0, le=1000, description="listing pages to follow; 0 = all (auto-detected)")
     webhook_url: AnyHttpUrl | None = None
 
     @field_validator("site", mode="before")
