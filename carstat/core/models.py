@@ -41,6 +41,17 @@ class LearnSpec(BaseModel):
     description: str | None = None
 
 
+class FormPost(BaseModel):
+    """Submit a site's own form: HTTP posts the fields; browser routes open `page` and submit the real form."""
+
+    page: str  # the page that holds the form
+    index: int = 0  # which <form> on that page (document order)
+    method: str = "get"
+    fields: list[tuple[str, str]] = Field(default_factory=list)
+    encoding: str = "utf-8"
+    words: list[str] = Field(default_factory=list)  # still unplaced: browsers try dependent selects after a change
+
+
 class FetchRequest(BaseModel):
     """One of: url | query | site+query. Domain-agnostic."""
 
@@ -65,6 +76,7 @@ class FetchRequest(BaseModel):
     # Narrow listed items: words that must appear, year / price ranges. With site+query, parsed from the query
     # ('from 2020 to 2024', 'under 500') and these explicit fields win.
     filters: Filters | None = None
+    form: FormPost | None = None  # url is then the form's action
     max_route: Route = Route.STEALTH  # caller's ceiling: rungs above it never run for this request
     # Set by the worker pool, never stored: rungs above it escalate to a heavier pool (ESCALATE + next_route).
     pool_max: Route | None = Field(default=None, exclude=True)

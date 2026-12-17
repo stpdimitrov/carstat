@@ -22,6 +22,7 @@ from lxml import html as lxml_html
 
 from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Route
 from carstat.core.router import Router
+from carstat.discovery.forms import best_fill, read_forms, search_page_links
 from carstat.discovery.pagination import json_total, paginate
 from carstat.discovery.query import Filters, item_matches, merge, parse
 from carstat.extract.items import decode_html, extract_items
@@ -52,8 +53,15 @@ def clean_query(q: str) -> str:
 
 
 def apply(template: str, query: str) -> str:
+    """Fill a search URL template: {query} (form-encoded), {query_path} (word/word), {query_slug} (word-word)."""
+    words = [quote_plus(w) for w in clean_query(query).lower().split()]
     # unescape: JSON-LD in HTML often carries "&amp;" (also repairs templates saved before this fix)
-    return html.unescape(template).replace(PLACEHOLDER, quote_plus(clean_query(query)))
+    return (
+        html.unescape(template)
+        .replace(PLACEHOLDER, quote_plus(clean_query(query)))
+        .replace("{query_path}", "/".join(words))
+        .replace("{query_slug}", "-".join(words))
+    )
 
 
 def split_target(text: str) -> tuple[str | None, str | None, str | None]:
@@ -298,12 +306,15 @@ async def _home(router: Router, req: FetchRequest, domain: str) -> FetchResult:
     return await router.fetch(req.model_copy(update={"url": f"https://{domain}/", "query": None, "selectors": {}}))
 
 
+_WALL = re.compile(rb"type=[\"']?password|g-recaptcha|h-captcha|cf-turnstile|data-sitekey", re.I)
+
+
 def _listing(res: FetchResult, url: str, home: FetchResult | None, min_items: int = 2) -> bool:
+    """A page that lists entries: not the front page, not a sign-in or captcha wall."""
     items = _items_of(res)
-    return (
-        res.status == JobStatus.DONE and not landed_on_home(res, url, home) and items is not None
-        and len(items) >= min_items
-    )  # fmt: skip
+    if res.status != JobStatus.DONE or landed_on_home(res, url, home) or items is None or len(items) < min_items:
+        return False
+    return len(items) >= 3 or not (res.raw and _WALL.search(res.raw[:400_000]))
 
 
 def guess_paths(page: str | bytes, base_url: str, words: list[str], limit: int = 2) -> list[str]:
@@ -398,6 +409,38 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             attempts.extend(home.attempts)
         return home
 
+    async def via_form(src: FetchResult, src_url: str, rich_only: bool) -> tuple[FetchResult, str | None] | None:
+        """Fill the site's own form on `src` (lists, year/price fields, text box), submit, keep a listing."""
+        if src.status != JobStatus.DONE or not src.raw:
+            return None
+        page_url = str(src.meta.get("final_url") or src_url)
+        filled = best_fill(read_forms(src.raw, page_url), f)
+        if filled is None or (rich_only and not (filled.listed or filled.ranges)):
+            return None
+        url, post = filled.request()
+        res = await router.fetch(page_req.model_copy(update={"url": url, "form": post}))
+        if res.status == JobStatus.ESCALATE:
+            return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+        items = _items_of(res) or []
+        if not _listing(res, url, home, 1) or not any(item_matches(i, Filters(words=filled.placed)) for i in items):
+            attempts.extend(res.attempts)
+            notes.append(f"the form on {page_url} gave no matching listing")
+            return None
+        final = str(res.meta.get("final_url") or url)
+        took = ", ".join([*(["words " + " ".join(filled.placed)] if filled.placed else []), *filled.ranges])
+        reusable = final if (post.method == "get" or final != url) else None  # a POST endpoint can't be re-opened
+        got = await finish(res, final, f"form on {page_url} ({took})", set(f.words))
+        return got[0], reusable
+
+    # -- 1. a form that worked on this site before
+    if profile and profile.search_form_page:
+        src = await router.fetch(page_req.model_copy(update={"url": profile.search_form_page}))
+        if src.status == JobStatus.ESCALATE:
+            return src.model_copy(update={"attempts": attempts + list(src.attempts)}), None
+        attempts.extend(src.attempts)
+        if got := await via_form(src, profile.search_form_page, rich_only=False):
+            return got
+
     # -- 2. search page
     if not template and not (profile and profile.search_url_unusable):
         h = await get_home()
@@ -423,6 +466,19 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
     h = await get_home()
     if h.status == JobStatus.ESCALATE:
         return h.model_copy(update={"attempts": list(attempts)}), None
+    if h.status == JobStatus.DONE and h.raw and not (profile and profile.search_form_page):
+        if got := await via_form(h, f"https://{domain}/", rich_only=True):
+            return got
+        # the site's own search page (its "search" link): read its form
+        for link in search_page_links(h.raw, str(h.meta.get("final_url") or f"https://{domain}/")):
+            src = await router.fetch(page_req.model_copy(update={"url": link}))
+            if src.status == JobStatus.ESCALATE:
+                return src.model_copy(update={"attempts": attempts + list(src.attempts)}), None
+            attempts.extend(src.attempts)
+            if got := await via_form(src, link, rich_only=False):
+                if got[0].status in (JobStatus.DONE, JobStatus.NO_DATA):
+                    await _save(router, domain, search_form_page=link)
+                return got
     if h.status == JobStatus.DONE and h.raw:
         page, base = h, str(h.meta.get("final_url") or f"https://{domain}/")
         remaining = set(_tokens(words))
@@ -455,6 +511,8 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             items = _items_of(res) or []
             if _listing(res, url, home, 1) and any(item_matches(i, Filters(words=f.words)) for i in items):
                 attempts[-len(res.attempts) :] = []  # finish() adds them back
+                tpl = url[: -len("/".join(quote_plus(w) for w in _tokens(words)))] + "{query_path}"
+                await _save(router, domain, search_url=tpl, search_url_unusable=False)
                 return await finish(res, url, f"listing {url}", set(f.words))
         notes.append(f"no link on https://{domain}/ names {' '.join(_tokens(words))}")
     elif h.status != JobStatus.DONE:
