@@ -279,3 +279,18 @@ async def test_browsed_category_pages_are_followed_before_narrowing():
     res, url = await ss.fetch(Router([Catalog(), Paged()], store), FetchRequest(site="lots.example", query="Acme 550"))
     assert url == "https://lots.example/acme/" and len(res.meta["pages"]) == 2
     assert sorted(i["title"] for i in res.data["items"]) == ["Acme Blue lamp 550", "Acme Green lamp 550"]
+
+
+def test_query_links_match_cyrillic_words_by_text_and_transliterated_path():
+    page = """<html><body><ul>
+      <li><a href="/obiavi/prodazhbi/mezonet">Продажби</a></li>
+      <li><a href="/obiavi/naemi">Мезонет под наем</a></li>
+      <li><a href="/obiavi/kashti">Къщи</a></li>
+    </ul></body></html>"""
+    links = [u for u, _hit in ss.find_query_links(page, "https://site.bg/", "мезонет")]
+    assert set(links) == {"https://site.bg/obiavi/naemi", "https://site.bg/obiavi/prodazhbi/mezonet"}
+
+
+def test_apply_transliterates_path_slugs_only():
+    assert ss.apply("https://s.bg/obiavi/{query_path}", "мезонет София") == "https://s.bg/obiavi/mezonet/sofiya"
+    assert ss.apply("https://s.bg/s?q={query}", "мезонет").endswith("q=%D0%BC%D0%B5%D0%B7%D0%BE%D0%BD%D0%B5%D1%82")

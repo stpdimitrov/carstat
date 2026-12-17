@@ -141,3 +141,13 @@ def test_title_is_the_entrys_own_repeated_link_not_the_sellers():
     items = extract_items(f"<html><body><div>{rows}</div></body></html>", "https://x.example/")
     assert items[0]["url"] == "https://x.example/ad-0" and items[0]["title"] == "Acme 540 xDrive 0"
     assert all(i["url"].startswith("https://x.example/ad-") for i in items)
+
+
+def test_price_from_the_price_element_before_free_text():
+    card = (
+        '<div class="item"><h3><a href="/ad-{i}">Мезонет {i}</a></h3>'
+        '<div class="price">193 000 €</div><div class="info">193 000 € 78 кв.м, 3 спални</div></div>'
+    )
+    page = "<html><body><div class='ads'>" + "".join(card.format(i=i) for i in range(4)) + "</div></body></html>"
+    items = extract_items(page, "https://site.bg/")
+    assert len(items) == 4 and all(i["price"] == "193 000 €" for i in items)

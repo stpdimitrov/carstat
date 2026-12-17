@@ -178,6 +178,26 @@ def _pairs(el: Any) -> dict[str, str]:
     return out
 
 
+_PRICE_CLASS = re.compile(r"(?:^|[\s_-])price(?:$|[\s_-])", re.I)
+
+
+def _price_in(text: str) -> str | None:
+    for rx in _PRICES:
+        if m := rx.search(text):
+            return m.group(0).strip()
+    return None
+
+
+def _price_texts(el: Any) -> list[str]:
+    """Texts of the entry's elements whose class or itemprop names the price (class="price", "ad-price")."""
+    return [
+        _text(n)
+        for n in el.iter()
+        if isinstance(n.tag, str)
+        and (_PRICE_CLASS.search(n.get("class") or "") or (n.get("itemprop") or "").lower() == "price")
+    ]
+
+
 def _item(el: Any, base: str) -> dict[str, Any]:
     links = _links(el)
     # the entry's own link is the one it repeats (photo, title, "more details"); a seller or shop link
@@ -226,9 +246,10 @@ def _item(el: Any, base: str) -> dict[str, Any]:
             break
     if img := _image(el, base):
         item["image"] = img
-    for rx in _PRICES:
-        if m := rx.search(text):
-            item["price"] = m.group(0).strip()
+    # the element the page marks as the price first ("193 000 € 78 кв.м" in free text reads as "€ 78")
+    for src in [*_price_texts(el), text]:
+        if price := _price_in(src):
+            item["price"] = price
             break
     for k, v in _pairs(el).items():
         if k not in item and v:
