@@ -138,6 +138,22 @@ query (e.g. `/acme/` then `/acme/blue-lamp/`) and keeps only listed items that m
 If nothing matches, the job ends `needs_human` with no records: the front page is never stored as a search
 result. A `url` with spaces is rejected with a hint. A page the site answers with 404/410 ends as `not_found`.
 
+**The site's own search form.** Before browsing links, Carstat reads the forms on the home page and on the
+site's search page (a link whose path or text says search, in common languages): lists (`<select>`) get the
+options named by the words (`Acme`, `Alfa Blue`, counts like `(717)` ignored), the two year lists or year boxes
+get the range (from/min/ot/von... vs to/max/do/bis..., else first/second), price boxes the price range, a text
+box the words left. GET and POST forms both work, in the form's own charset (e.g. windows-1251). HTTP sends
+the fields; browser rungs fill and submit the real form on the page, so lists the page fills after a change
+(the second list depending on the first) get the leftover words too. Forms guarded by a captcha token are
+never submitted. What worked is saved on the site profile: `search_form_page` (form page refilled per query)
+or a `search_url` path template with `{query_path}` (`word/word`) / `{query_slug}` (`word-word`) learned from
+the site's own listing URLs. Sign-in and captcha pages are never taken as a listing: such sites end
+`needs_human`.
+
+**Regression over real sites.** `uv run python scripts/site_regress.py [sites...] [--max browser|stealth]`
+runs ~10 site + query cases live (no Postgres, fresh CARSTAT_HOME) and prints a verdict per site: ok, partial
+(some items miss the words/range: a bug), no_data, blocked.
+
 **Words and filters.** The query is split into words and ranges: `acme 540 from 2024 to 2024`,
 `blue lamp 2019-2021 under 500`, `since 2018`, `2020+`, `between 10 and 20`, `от 2020 до 2022`. 4-digit 1900..2100
 numbers are years, other ranges are prices; numbers that are part of a name (540) stay words. Only the words go to

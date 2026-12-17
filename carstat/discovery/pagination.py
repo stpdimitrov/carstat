@@ -17,7 +17,7 @@ import logging
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -157,6 +157,19 @@ def json_total(data: Any) -> dict[str, int]:
     return found
 
 
+def page_url(url: str, n: int, raw: bytes | str = b"") -> str:
+    """The URL of page n when the page shows how many pages there are but links them only by script
+    (buttons): the page's own page parameter if any link uses one, else ?page=n."""
+    u = urlsplit(url)
+    if _PAGE_IN_PATH.search(u.path):
+        return u._replace(path=_PAGE_IN_PATH.sub(lambda m: m.group(0).replace(m.group(1), str(n)), u.path)).geturl()
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    found = re.search(r"[?&;](" + "|".join(_PAGE_PARAMS) + r")=\d+", text, re.I)
+    name = found.group(1) if found else "page"
+    q = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k.lower() != name.lower()]
+    return u._replace(query=urlencode([*q, (name, str(n))])).geturl()
+
+
 def _items(res: FetchResult) -> list[Any] | None:
     data = res.data if isinstance(res.data, dict) else None
     items = data.get("items") if data else None
@@ -164,7 +177,16 @@ def _items(res: FetchResult) -> list[Any] | None:
 
 
 def _key(item: Any) -> str:
-    return str(item.get("url") or item) if isinstance(item, dict) else str(item)
+    return str(item.get("url") or item.get("id") or item) if isinstance(item, dict) else str(item)
+
+
+def _shape(item: Any) -> str:
+    """What kind of entry: the first path word of its link (/offer-123-x -> 'offer'), '-' without a link."""
+    url = item.get("url") if isinstance(item, dict) else None
+    if not url:
+        return "-"
+    seg = next((p for p in urlsplit(str(url)).path.split("/") if p), "")
+    return re.sub(r"[-_]?\d.*$", "", seg).lower()
 
 
 async def paginate(
@@ -189,8 +211,11 @@ async def paginate(
     total, evidence = detect_total_pages(first.raw, str(first.meta.get("final_url") or url), len(items) or None)
     found = f"site shows {total} pages ({evidence}); " if total else ""
     auto = max_pages == 0
+    # a pager shows only a window of page numbers (1 2 3 ... next): its highest number is a floor, so in
+    # "all" mode keep following real next links past it; "page x of y" and result counts are exact
+    floor = evidence == "pager"
     if auto:
-        max_pages = min(total, cap) if total else cap
+        max_pages = cap if floor or not total else min(total, cap)
         if total and total > cap:
             found += f"capped at {cap} (CARSTAT_MAX_PAGES_CAP); "
     if max_pages <= 1:
@@ -207,18 +232,28 @@ async def paginate(
     page, base = first, str(first.meta.get("final_url") or url)
     stop = "no next page"
     page_req = req.model_copy(update={"query": None, "max_pages": 1})
+    synth = False
+    kinds = {_shape(i) for i in items}
     while len(pages) < max_pages:
         nxt = find_next_page(page.raw or b"", base, seen)
+        # count shown but pages linked only by script; or no pager in the HTML at all under a full page:
+        # try the page's own page parameter (kept only while it brings new entries of the same kind)
+        guess = (total and len(pages) < total) or (not total and (synth or len(pages) == 1) and len(items) >= 10)
+        if not nxt and guess:
+            nxt = page_url(url, len(pages) + 1, first.raw)
+            nxt = None if nxt in seen else nxt
+            synth = nxt is not None
         if not nxt:
-            stop = "no next page"
+            stop = "reached the last page" if total and len(pages) >= total else "no next page"
             break
         seen.add(nxt)
         res = await router.fetch(page_req.model_copy(update={"url": nxt}))
         attempts += res.attempts
         final = str(res.meta.get("final_url") or nxt)
         got = _items(res)
-        if res.status != JobStatus.DONE or got is None or not res.raw:
-            stop = f"page {len(pages) + 1} ended {res.status.value}"
+        if res.status != JobStatus.DONE or not got or not res.raw:
+            why = res.status.value if res.status != JobStatus.DONE else "with no entries"
+            stop = f"page {len(pages) + 1} ended {why}"
             break
         if final in seen - {nxt} or urlsplit(final).path in ("", "/") or res.raw == page.raw:
             stop = f"page {len(pages) + 1} repeated an earlier page"
@@ -227,6 +262,12 @@ async def paginate(
         if not new:
             stop = f"page {len(pages) + 1} had no new items"
             break
+        same = [i for i in new if _shape(i) in kinds]
+        if not same:
+            stop = f"page {len(pages) + 1} lists something else (no more entries)"
+            break
+        last = len(same) < len(new)  # the entries end on this page; the rest is other links
+        new = same
         seen.add(final)
         pages.append(nxt)
         raw_count = len(new)
@@ -236,8 +277,15 @@ async def paginate(
         merged += new
         log.info("page %d: %d new items (%d kept)", len(pages), raw_count, len(new), extra={"url": nxt})
         page, base = res, final
+        if last:
+            stop = f"entries end on page {len(pages)}"
+            break
     else:
-        stop = "reached the last page" if auto and total and len(pages) >= total else f"stopped at {max_pages} pages"
+        stop = (
+            "reached the last page"
+            if auto and total and not floor and len(pages) >= total
+            else f"stopped at {max_pages} pages"
+        )
     note = f"{found}{len(pages)} page(s), {len(merged)} items; {stop}"
     return first.model_copy(
         update={

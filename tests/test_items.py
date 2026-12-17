@@ -114,3 +114,30 @@ async def test_stealth_reopens_target_when_challenge_lands_on_home(monkeypatch):
     target = "https://a.example/?do=search&story=x"
     res = await StealthAdapter(Settings(), pool).run(FetchRequest(url=target), None)  # type: ignore[arg-type]
     assert pool.calls == [target, target] and res.final_url == target
+
+
+def test_items_inside_a_form_and_with_mixed_classes():
+    from carstat.extract.items import extract_items
+
+    rows = "".join(
+        f'<div class="item{" TOP" if i < 2 else ""}"><a href="/ad-{i}">Acme 540 number {i}</a>'
+        f"<div>{i}9 900 € · {2018 + i} · mark <input type=checkbox name=m{i}></div></div>"
+        for i in range(5)
+    )
+    page = f"<html><body><form name='list'>{rows}</form></body></html>"
+    items = extract_items(page, "https://x.example/")
+    assert [i["url"] for i in items] == [f"https://x.example/ad-{i}" for i in range(5)]
+
+
+def test_title_is_the_entrys_own_repeated_link_not_the_sellers():
+    from carstat.extract.items import extract_items
+
+    rows = "".join(
+        f'<div class="item"><a href="/ad-{i}"><img alt="Photo"></a><a href="/ad-{i}">Acme 540 xDrive {i}</a>'
+        f'<span>{i}9 900 €</span><a href="https://dealer{i}.example/">Big Dealer Name Sofia - importer and lease</a>'
+        f'<a href="/ad-{i}">More details and 5 photos</a></div>'
+        for i in range(4)
+    )
+    items = extract_items(f"<html><body><div>{rows}</div></body></html>", "https://x.example/")
+    assert items[0]["url"] == "https://x.example/ad-0" and items[0]["title"] == "Acme 540 xDrive 0"
+    assert all(i["url"].startswith("https://x.example/ad-") for i in items)

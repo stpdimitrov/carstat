@@ -21,24 +21,35 @@ import re
 from collections import defaultdict
 from statistics import median
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
 
 MIN_ITEMS = 3
 MAX_ITEMS = 200
-_SKIP_ANCESTORS = {"nav", "header", "footer", "aside", "form", "select", "noscript"}
-_SKIP_HINT = re.compile(r"\b(?:nav|menu|breadcrumb|footer|header|pagination|pager|tabs?|social|share|cookie)\b", re.I)
+# no "form": many listings sit inside one (compare / mark checkboxes on every entry)
+_SKIP_ANCESTORS = {"nav", "header", "footer", "aside", "select", "noscript"}
+# a class/id token that names page chrome: "nav", "main-menu", "footer-links", "breadcrumbs" (not "[&_tab]:x")
+_SKIP_HINT = re.compile(
+    r"(?:^|\s)(?:[a-z0-9]+[-_])?(?:nav|navbar|navigation|menu|breadcrumbs?|footer|header|pagination|pager|tabs?|"
+    r"social|share|cookies?)(?:[-_][a-z0-9-]+)?(?=\s|$)",
+    re.I,
+)
 _DROP = ("script", "style", "noscript", "template", "svg")
 _WS = re.compile(r"\s+")
 _CHARSET = re.compile(rb"""<meta[^>]+charset=["']?([\w-]+)""", re.I)
 _XML_DECL = re.compile(r"^\s*<\?xml[^>]*\?>")
 _CUR = r"(?:[$€£¥₹₽]|\b(?:USD|EUR|GBP|BGN|CHF|JPY|CAD|AUD|PLN|RON|SEK|NOK|DKK|CZK|HUF|TRY|RUB|INR|CNY)\b)"
-_NUM = r"\d(?:[\d.,' ]*\d)?"
+# 29,950 / 29.950 / 29 950 / 1'250.50 / 75 — groups of three only, so "29,950 1 06" stops at 29,950
+_NUM = r"(?:\d{1,3}(?:[.,' \u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d))"
 # symbol/code first ("$ 1,250", "EUR 75") is the safer read; number first ("75 €") as a fallback
-_PRICES = (re.compile(rf"{_CUR}\s?{_NUM}"), re.compile(rf"(?<![\w.,-]){_NUM}\s?(?:{_CUR}|лв\.?)"))
+_LOCAL_CUR = r"(?:лв\.?|zł|z\u0142|Kč|kr\.?|lei|Ft|₺|₴|\u0440\u0443\u0431\.?|\u0433\u0440\u043d\.?)"
+_PRICES = (re.compile(rf"{_CUR}\s?{_NUM}"), re.compile(rf"(?<![\w.,-]){_NUM}\s?(?:{_CUR}|{_LOCAL_CUR})"))
 _LABEL = re.compile(r"^\s*([^\W\d_][\w .#/()-]{0,40}?)\s*:\s*(\S.{0,200}?)\s*$", re.S)
+
+
+_TRACK = re.compile(r"track|testid|test-id|position|index|impression|analytics|gtm|ga-|event|source|orientation", re.I)
 
 
 def _text(el: Any) -> str:
@@ -56,7 +67,9 @@ def _sig(el: Any) -> tuple[str, str]:
 
 
 def _skipped(el: Any) -> bool:
-    for a in el.iterancestors():
+    for depth, a in enumerate(el.iterancestors()):
+        if depth > 8:  # a page-level wrapper class ("has-header") says nothing about the list
+            break
         if a.tag in _SKIP_ANCESTORS:
             return True
         hint = f"{a.get('id') or ''} {a.get('class') or ''} {a.get('role') or ''}"
@@ -73,6 +86,11 @@ def _links(el: Any) -> list[Any]:
     ]
 
 
+def _entry_id(el: Any) -> str | None:
+    v = el.get("data-guid") or el.get("data-id") or el.get("id")
+    return v or None
+
+
 def _best_group(doc: Any) -> list[Any]:
     best: tuple[float, list[Any]] = (0.0, [])
     for parent in doc.iter():
@@ -84,13 +102,18 @@ def _best_group(doc: Any) -> list[Any]:
         groups: dict[tuple[str, str], list[Any]] = defaultdict(list)
         for k in kids:
             groups[_sig(k)].append(k)
+            for c in set((k.get("class") or "").split()):
+                groups[(k.tag, "." + c)].append(k)  # share one class ("item" in "item top" / "item")
         for (tag, _cls), members in groups.items():
             if len(members) < MIN_ITEMS or tag in ("option", "br", "script", "style", "head", "meta", "link"):
                 continue
             if _skipped(parent) or _SKIP_HINT.search(f"{parent.get('id') or ''} {parent.get('class') or ''}"):
                 continue
-            with_link = [m for m in members if _links(m)]
-            if len(with_link) < max(MIN_ITEMS, len(members) * 0.6):
+            # an entry opens by its link, or by script from its own id (data-guid / data-id, unique per entry)
+            ids = [_entry_id(m) for m in members]
+            unique = {i for i in ids if i and ids.count(i) == 1}
+            opened = [m for m, i in zip(members, ids, strict=True) if _links(m) or i in unique]
+            if len(opened) < max(MIN_ITEMS, len(members) * 0.6):
                 continue
             lens = [len(_text(m)) for m in members]
             med = median(lens)
@@ -98,20 +121,30 @@ def _best_group(doc: Any) -> list[Any]:
                 continue
             # many items with substantial text wins; nested richness (images, several fields) breaks ties
             richness = median([len(list(m.iter())) for m in members])
-            score = len(members) * min(med, 400) * (1 + min(richness, 40) / 40)
+            score = len(members) ** 1.5 * min(med, 300) * (1 + min(richness, 40) / 40)
             if score > best[0]:
                 best = (score, members)
     return best[1]
 
 
+_ICON = re.compile(r"\.svg(?:$|\?)|icon|logo|sprite|badge|flag|spacer|pixel|blank\.", re.I)
+
+
 def _image(el: Any, base: str) -> str | None:
+    """The entry's photo: skips icons, logos, badges and SVGs (a 'TOP' ribbon is not the picture)."""
+    fallback = None
     for img in el.iter("img"):
-        src = img.get("src") or img.get("data-src") or img.get("data-original") or img.get("data-lazy-src")
-        if not src and img.get("srcset"):
+        src = img.get("data-src") or img.get("data-original") or img.get("data-lazy-src") or img.get("src")
+        if (not src or src.startswith("data:")) and img.get("srcset"):
             src = img.get("srcset").split(",")[0].split()[0]
-        if src and not src.startswith("data:"):
-            return str(urljoin(base, str(src).strip()))
-    return None
+        if not src or src.startswith("data:"):
+            continue
+        url = str(urljoin(base, str(src).strip()))
+        if _ICON.search(url) or _ICON.search(img.get("class") or ""):
+            fallback = fallback or url
+            continue
+        return url
+    return fallback
 
 
 def _pairs(el: Any) -> dict[str, str]:
@@ -121,6 +154,12 @@ def _pairs(el: Any) -> dict[str, str]:
             dd = dt.getnext()
             if dd is not None and dd.tag == "dd":
                 out.setdefault(_key(_text(dt)), _text(dd))
+    for node in el.iter():  # fields the page names itself: data-parameter="year", itemprop="price", ...
+        if not isinstance(node.tag, str):
+            continue
+        name = node.get("data-parameter") or node.get("data-field") or node.get("data-name") or node.get("itemprop")
+        if name and len(node) <= 3 and (v := _text(node) or node.get("content") or ""):
+            out.setdefault(_key(name), v[:200])
     for tr in el.iter("tr"):
         cells = [c for c in tr if c.tag in ("th", "td")]
         if len(cells) == 2:
@@ -141,8 +180,16 @@ def _pairs(el: Any) -> dict[str, str]:
 
 def _item(el: Any, base: str) -> dict[str, Any]:
     links = _links(el)
+    # the entry's own link is the one it repeats (photo, title, "more details"); a seller or shop link
+    # inside the entry appears less often
+    counts: dict[str, int] = defaultdict(int)
+    for x in links:
+        counts[x.get("href").strip()] += 1
+    main = max(counts, key=lambda h: (counts[h], -list(counts).index(h))) if counts else None
+    repeated = main is not None and counts[main] > 1
     title = None
     url = None
+    js_link = False
     for h in el.iter("h1", "h2", "h3", "h4", "h5", "h6"):
         t = _text(h)
         if t:
@@ -152,15 +199,24 @@ def _item(el: Any, base: str) -> dict[str, Any]:
                 a = next((x for x in h.iterancestors() if x.tag == "a"), None)
             if a is not None and a.get("href"):
                 url = a.get("href")
+            elif a is not None:
+                js_link = True  # the title opens the entry by script: other links are not the entry
             break
     if title is None and links:
-        a = max(links, key=lambda x: len(_text(x)))
-        title, url = _text(a) or None, a.get("href")
+        own = [x for x in links if x.get("href").strip() == main] if repeated else links
+        texts = [t for t in (_text(x) for x in own) if t]
+        if repeated and texts:
+            title = texts[0]  # a "more details" link to the same place usually comes after the title
+        else:
+            a = max(links, key=lambda x: len(_text(x)))
+            title, url = _text(a) or None, a.get("href")
+        if title is None:
+            title = next((i.get("alt") for x in own for i in x.iter("img") if i.get("alt")), None)
     if title is None:
         img = next(el.iter("img"), None)
         title = (img.get("alt") or None) if img is not None else None
-    if url is None and links:
-        url = links[0].get("href")
+    if url is None and links and not js_link:
+        url = main if repeated else links[0].get("href")
     text = _text(el)
     item: dict[str, Any] = {"title": title, "url": urljoin(base, url.strip()) if url else None}
     for p in el.iter("p"):
@@ -177,6 +233,18 @@ def _item(el: Any, base: str) -> dict[str, Any]:
     for k, v in _pairs(el).items():
         if k not in item and v:
             item[k] = v
+    # the entry's own data-* attributes (data-price="29950", data-first-registration="07-2018") when they
+    # repeat what the entry shows (29,950 / 07/2018): that keeps the content and drops tracking values
+    digits = re.sub(r"\D", "", text)
+    low = text.lower()
+    for k, v in el.attrib.items():
+        if not k.startswith("data-") or not v or len(v) > 80 or _TRACK.search(k):
+            continue
+        vd = re.sub(r"\D", "", v)
+        if (len(vd) >= 2 and len(vd) * 2 >= len(v) and vd in digits) or (not vd and len(v) >= 3 and v.lower() in low):
+            item.setdefault(_key(k[5:]), v)
+    if not item.get("url"):
+        item.setdefault("id", _entry_id(el))
     item["text"] = text[:500]
     return {k: v for k, v in item.items() if v not in (None, "")}
 
@@ -235,4 +303,60 @@ def extract_items(page_html: str | bytes, base_url: str) -> list[dict[str, Any]]
     cards = [c for c in cards if c.get("title") or c.get("url")]
     table = _table_items(doc, base_url)
     items = table if len(table) >= len(cards) else cards  # a real table keeps its column names
-    return items if len(items) >= MIN_ITEMS else []
+    items = _same_site(items, base_url)
+    if len(items) < MIN_ITEMS:
+        return []
+    return _links_by_id(items, page_html, base_url)
+
+
+_NOT_PAGE = re.compile(
+    r"(?:^|/)(?:api|graphql|fav\w*|watch\w*|save\w*|compare|share|track\w*|login|report|static|cdn|img|images?)(?:/|$)",
+    re.I,
+)
+_QUOTED = re.compile(r"[\"'](https?://[^\"'\s<>]+|/[^\"'\s<>]*)[\"']")
+_ASSET = re.compile(r"\.(?:jpe?g|png|webp|gif|svg|avif|js|css|json)(?:$|\?)", re.I)
+
+
+def _links_by_id(items: list[dict[str, Any]], page_html: str, base_url: str) -> list[dict[str, Any]]:
+    """Entries the page opens by script have no link in their HTML, but the page usually names each one's
+    address elsewhere (a data script, a JSON blob): find the same-site page address that contains the id."""
+    todo = [i for i in items if not i.get("url") and len(str(i.get("id") or "")) >= 6]
+    if not todo:
+        return items
+    text = page_html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/")
+    here = _site(urlsplit(base_url).hostname)
+    cands: set[str] = set()
+    for m in _QUOTED.finditer(text):
+        try:
+            url = urljoin(base_url, m.group(1))
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if not _ASSET.search(url) and _site(parts.hostname) == here and not _NOT_PAGE.search(parts.path):
+            cands.add(url)
+    for item in todo:
+        ident = str(item["id"])
+        best: tuple[tuple[bool, bool, int], str] | None = None
+        for url in cands:
+            if ident not in url:
+                continue
+            parts = urlsplit(url)
+            rank = (ident in parts.path, not parts.query, len(parts.path))
+            if best is None or rank > best[0]:
+                best = (rank, url)
+        if best:
+            item["url"] = best[1]
+    return items
+
+
+def _site(host: str | None) -> str:
+    parts = (host or "").lower().removeprefix("www.").split(".")
+    return ".".join(parts[-3:] if len(parts) > 2 and len(parts[-2]) <= 3 else parts[-2:])  # co.uk, com.au
+
+
+def _same_site(items: list[dict[str, Any]], base_url: str) -> list[dict[str, Any]]:
+    """Drop entries that lead to another site (a news teaser or ad slot among the listings),
+    when most entries stay on this one."""
+    here = _site(urlsplit(base_url).hostname)
+    on = [i for i in items if not i.get("url") or _site(urlsplit(i["url"]).hostname) == here]
+    return on if len(on) * 2 >= len(items) else items

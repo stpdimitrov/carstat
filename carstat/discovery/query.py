@@ -41,6 +41,7 @@ class Filters(BaseModel):
     """Structured filters for listed items. Every field is optional; words must all appear in an item."""
 
     words: list[str] = Field(default_factory=list)
+    text: str = Field(default="", exclude=True)  # the words as typed (case kept), for search boxes and APIs
     year_min: int | None = None
     year_max: int | None = None
     price_min: float | None = None
@@ -98,6 +99,7 @@ def parse(text: str) -> Filters:
                 f.price_min = lo if lo is not None else f.price_min
                 f.price_max = hi if hi is not None else f.price_max
             rest = rest.replace(m.group(0), " ", 1)
+    f.text = " ".join(t for t in _TOKEN.findall(rest) if t.lower() not in _STOP)
     f.words = [w for w in (t.lower() for t in _TOKEN.findall(rest)) if w not in _STOP and (len(w) >= 2 or w.isdigit())]
     return f
 

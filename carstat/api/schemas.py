@@ -128,8 +128,9 @@ class SitePatch(BaseModel):
     @field_validator("search_url")
     @classmethod
     def _template(cls, v: str | None) -> str | None:
-        if v is not None and (not v.startswith(("http://", "https://")) or "{query}" not in v):
-            raise ValueError('search_url must be an http(s) URL containing "{query}"')
+        marks = ("{query}", "{query_path}", "{query_slug}")
+        if v is not None and (not v.startswith(("http://", "https://")) or not any(m in v for m in marks)):
+            raise ValueError('search_url must be an http(s) URL containing "{query}", "{query_path}" or "{query_slug}"')
         return v
 
 

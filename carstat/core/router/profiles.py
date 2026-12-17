@@ -30,6 +30,8 @@ class SiteProfile(BaseModel):
     # site + query without a URL: the site's search page, "{query}" is replaced (found or set via PATCH)
     search_url: str | None = None
     search_url_unusable: bool = False  # its search page bounced to the front page: browse links instead
+    # a page holding the site's own search form that worked (filled again for every query)
+    search_form_page: str | None = None
 
 
 class ProfileStore(Protocol):

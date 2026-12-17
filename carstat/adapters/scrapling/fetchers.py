@@ -73,6 +73,20 @@ class HttpAdapter(_ScraplingBase):
         from scrapling.fetchers import AsyncFetcher
 
         assert req.url
+        if req.form is not None and req.form.method == "post":
+            from urllib.parse import urlencode
+
+            return await AsyncFetcher.post(
+                req.url,
+                data=urlencode(req.form.fields, encoding=req.form.encoding, errors="replace"),
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": req.form.page},
+                impersonate="chrome",
+                stealthy_headers=True,
+                timeout=self.s.http_timeout_s,
+                proxy=self.s.proxy,
+                retries=1,
+                selector_config=self._selector_config(req.url),
+            )
         return await AsyncFetcher.get(
             req.url,
             impersonate="chrome",
@@ -88,6 +102,66 @@ def landed_elsewhere(wanted: str, final: str) -> bool:
     """Different path, or the query string was dropped/changed (scheme, host case and trailing / ignored)."""
     w, f = urlsplit(wanted), urlsplit(final)
     return w.path.rstrip("/") != f.path.rstrip("/") or (bool(w.query) and w.query != f.query)
+
+
+_FILL_JS = """
+(a) => {
+  const norm = (s) => (s || "").toLowerCase().replace(/\\(\\s*[\\d\\s]+\\)\\s*$/, "").replace(/\\s+/g, " ").trim();
+  const form = document.querySelectorAll("form")[a.index];
+  if (!form) return [];
+  const fire = (el) => ["input", "change"].forEach((t) => el.dispatchEvent(new Event(t, { bubbles: true })));
+  if (a.fields) {
+    for (const [name, value] of a.fields) {
+      const el = form.elements.namedItem(name);
+      if (!el || el.type === "hidden") continue;
+      if (el.length !== undefined && el.tagName !== "SELECT") {  // radio group
+        for (const r of el) { if (r.value === value) r.checked = true; }
+        continue;
+      }
+      el.value = value; fire(el);
+    }
+    return [];
+  }
+  // second pass: selects filled in by the page after a change (dependent lists): place the remaining words
+  let left = a.words.slice();
+  for (const sel of form.querySelectorAll("select")) {
+    if (sel.selectedIndex > 0 || !left.length) continue;
+    for (let n = Math.min(3, left.length); n > 0; n--) {
+      let hit = null;
+      for (let i = 0; i + n <= left.length && !hit; i++) {
+        const want = left.slice(i, i + n).join(" ");
+        const opt = [...sel.options].find((o) => norm(o.text) === want);
+        if (opt) hit = [i, opt];
+      }
+      if (hit) { sel.value = hit[1].value; fire(sel); left.splice(hit[0], n); break; }
+    }
+  }
+  return left;
+}
+"""
+
+
+def _submit_form(form: Any) -> Any:
+    """page_action: set the fields on the page's real form, place leftover words in lists the page fills in
+    after a change, then submit as a person would (the browser applies the form's own encoding)."""
+
+    async def act(page: Any) -> None:
+        await page.evaluate(_FILL_JS, {"index": form.index, "fields": form.fields})
+        if form.words:
+            await page.wait_for_timeout(1200)
+            await page.evaluate(_FILL_JS, {"index": form.index, "fields": None, "words": form.words})
+            await page.wait_for_timeout(300)
+        async with page.expect_navigation(wait_until="domcontentloaded", timeout=30_000):
+            await page.evaluate(
+                "(i) => { const f = document.querySelectorAll('form')[i];"
+                " const b = f.querySelector('[type=submit],button:not([type=button])');"
+                " if (f.requestSubmit) { try { b ? f.requestSubmit(b) : f.requestSubmit(); return; } catch (e) {} }"
+                " f.submit(); }",
+                form.index,
+            )
+        await page.wait_for_load_state("networkidle", timeout=15_000)
+
+    return act
 
 
 _SESSION_LEVEL = {"headless", "hide_canvas", "block_webrtc", "proxy"}
@@ -118,13 +192,18 @@ class BrowserAdapter(_ScraplingBase):
     async def _get(self, req: FetchRequest) -> Any:
         assert req.url
         kw = self._browser_kwargs(req)
+        url = req.url
+        if req.form is not None:  # open the page with the form, fill it like a person would, submit
+            url, kw["page_action"] = req.form.page, _submit_form(req.form)
         if self.sessions is None:
             from scrapling.fetchers import StealthyFetcher
 
-            return await StealthyFetcher.async_fetch(req.url, **kw)
+            return await StealthyFetcher.async_fetch(url, **kw)
         site = req.domain or "_"
         kw = {k: v for k, v in kw.items() if k not in _SESSION_LEVEL}
-        page = await self.sessions.fetch(site, req.url, **kw)
+        page = await self.sessions.fetch(site, url, **kw)
+        if req.form is not None:
+            return page
         if kw.get("solve_cloudflare") and landed_elsewhere(req.url, str(page.url)):
             # A challenge can hand back the site's landing page instead of the URL asked for. The session
             # now holds the clearance cookie, so open the target again (no challenge this time).
