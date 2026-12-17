@@ -164,11 +164,14 @@ def test_items_from_other_sites_and_script_links_and_data_attributes():
     from carstat.extract.items import extract_items
 
     cards = "".join(
-        f'<article data-guid="g{i}" data-price="{i}9950" data-first-registration="07-201{i}" data-testid="x">'
-        f'<a class="t"><h2>Acme 540 {i}</h2></a><a href="/dealer/d{i}">Dealer {i}</a><p>€ {i}9,950</p></article>'
+        f'<article data-guid="g{i}" data-price="{i}9950" data-first-registration="07-201{i}" data-testid="x"'
+        ' data-boost-level="7" data-customer-id="555123">'
+        f'<a class="t"><h2>Acme 540 {i}</h2></a><a href="/dealer/d{i}">Dealer {i}</a>'
+        f"<p>€ {i}9,950 · 07/201{i}</p></article>"
         for i in range(4)
     )
     news = '<article><a href="https://news.example/x"><h2>Some news headline here</h2></a><p>text text</p></article>'
     items = extract_items(f"<html><body><div>{cards}{news}</div></body></html>", "https://www.cars.example/l")
     assert len(items) == 4 and all("url" not in i for i in items)  # never the dealer link
     assert items[0]["id"] == "g0" and items[0]["first_registration"] == "07-2010" and "testid" not in items[0]
+    assert "boost_level" not in items[0] and "customer_id" not in items[0]  # tracking values the entry doesn't show

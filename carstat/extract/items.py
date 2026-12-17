@@ -225,9 +225,15 @@ def _item(el: Any, base: str) -> dict[str, Any]:
     for k, v in _pairs(el).items():
         if k not in item and v:
             item[k] = v
-    # the entry's own data-* attributes (data-price="29950", data-first-registration="07-2018"), minus tracking
+    # the entry's own data-* attributes (data-price="29950", data-first-registration="07-2018") when they
+    # repeat what the entry shows (29,950 / 07/2018): that keeps the content and drops tracking values
+    digits = re.sub(r"\D", "", text)
+    low = text.lower()
     for k, v in el.attrib.items():
-        if k.startswith("data-") and v and len(v) <= 80 and not _TRACK.search(k):
+        if not k.startswith("data-") or not v or len(v) > 80 or _TRACK.search(k):
+            continue
+        vd = re.sub(r"\D", "", v)
+        if (len(vd) >= 2 and len(vd) * 2 >= len(v) and vd in digits) or (not vd and len(v) >= 3 and v.lower() in low):
             item.setdefault(_key(k[5:]), v)
     if not item.get("url"):
         item.setdefault("id", el.get("data-guid") or el.get("data-id") or el.get("id"))

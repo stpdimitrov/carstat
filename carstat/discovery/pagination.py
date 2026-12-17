@@ -248,8 +248,9 @@ async def paginate(
         attempts += res.attempts
         final = str(res.meta.get("final_url") or nxt)
         got = _items(res)
-        if res.status != JobStatus.DONE or got is None or not res.raw:
-            stop = f"page {len(pages) + 1} ended {res.status.value}"
+        if res.status != JobStatus.DONE or not got or not res.raw:
+            why = res.status.value if res.status != JobStatus.DONE else "with no entries"
+            stop = f"page {len(pages) + 1} ended {why}"
             break
         if final in seen - {nxt} or urlsplit(final).path in ("", "/") or res.raw == page.raw:
             stop = f"page {len(pages) + 1} repeated an earlier page"
@@ -258,9 +259,12 @@ async def paginate(
         if not new:
             stop = f"page {len(pages) + 1} had no new items"
             break
-        if sum(_shape(i) in kinds for i in new) * 2 < len(new):
+        same = [i for i in new if _shape(i) in kinds]
+        if not same:
             stop = f"page {len(pages) + 1} lists something else (no more entries)"
             break
+        last = len(same) < len(new)  # the entries end on this page; the rest is other links
+        new = same
         seen.add(final)
         pages.append(nxt)
         raw_count = len(new)
@@ -270,6 +274,9 @@ async def paginate(
         merged += new
         log.info("page %d: %d new items (%d kept)", len(pages), raw_count, len(new), extra={"url": nxt})
         page, base = res, final
+        if last:
+            stop = f"entries end on page {len(pages)}"
+            break
     else:
         stop = "reached the last page" if auto and total and len(pages) >= total else f"stopped at {max_pages} pages"
     note = f"{found}{len(pages)} page(s), {len(merged)} items; {stop}"
