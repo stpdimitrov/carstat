@@ -175,3 +175,46 @@ def test_items_from_other_sites_and_script_links_and_data_attributes():
     assert len(items) == 4 and all("url" not in i for i in items)  # never the dealer link
     assert items[0]["id"] == "g0" and items[0]["first_registration"] == "07-2010" and "testid" not in items[0]
     assert "boost_level" not in items[0] and "customer_id" not in items[0]  # tracking values the entry doesn't show
+
+
+class WindowPages(Pages):
+    """A pager that shows only three numbers around the current page (1 2 3, then 2 3 4, ...)."""
+
+    async def run(self, req, profile):  # type: ignore[no-untyped-def]
+        from carstat.extract.items import extract_items
+
+        self.urls.append(req.url)
+        n = int(req.url.rstrip("/").rsplit("/", 1)[1]) if "/page/" in req.url else 1
+        lots = "".join(
+            f'<div class="lot"><h3><a href="/acme/x/{n}{k}">Acme lamp {n}{k}</a></h3><p>$ {n}{k}</p></div>'
+            for k in range(3)
+        )
+        nums = range(max(1, n - 1), min(self.last, max(1, n - 1) + 2) + 1)
+        pager = '<div class="pagination">' + " ".join(f'<a href="/acme/page/{i}/">{i}</a>' for i in nums)
+        pager += f' <a href="/acme/page/{n + 1}/">next</a></div>' if n < self.last else "</div>"
+        body = f'<html><body><div class="list">{lots}</div>{pager}</body></html>'
+        data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, req.url)}
+        return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=req.url, status_code=200)
+
+
+async def test_window_pager_is_a_floor_and_next_links_are_followed_past_it():
+    site = WindowPages(last=7)
+    res, _ = await ss.fetch(Router([site], MemoryProfileStore()), FetchRequest(url="https://s.example/acme/"))
+    assert len(res.meta["pages"]) == 7 and len(res.data["items"]) == 21, res.meta["pagination"]
+
+
+def test_script_opened_entries_get_their_link_from_the_page_data():
+    from carstat.extract.items import extract_items
+
+    ids = ["a977a5fc-ad75-49ba", "0aa1d0c7-1111-2222", "9dabab1c-3333-4444"]
+    cards = "".join(
+        f'<article data-guid="{g}"><a class="t"><h2>Acme 540 {i}</h2></a><a href="/dealer/d{i}">Dealer {i}</a>'
+        f"<p>€ {i}9,950 · 07/201{i}</p></article>"
+        for i, g in enumerate(ids)
+    )
+    blob = ",".join(
+        f'{{"id":"{g}","url":"\\/offers\\/acme-540-{g}","fav":"/api/favorites/{g}","img":"/i/{g}.jpg"}}' for g in ids
+    )
+    page = f'<html><body><div>{cards}</div><script id="data" type="application/json">[{blob}]</script></body></html>'
+    items = extract_items(page, "https://www.cars.example/lst")
+    assert [i["url"] for i in items] == [f"https://www.cars.example/offers/acme-540-{g}" for g in ids]

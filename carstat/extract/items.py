@@ -296,7 +296,49 @@ def extract_items(page_html: str | bytes, base_url: str) -> list[dict[str, Any]]
     table = _table_items(doc, base_url)
     items = table if len(table) >= len(cards) else cards  # a real table keeps its column names
     items = _same_site(items, base_url)
-    return items if len(items) >= MIN_ITEMS else []
+    if len(items) < MIN_ITEMS:
+        return []
+    return _links_by_id(items, page_html, base_url)
+
+
+_NOT_PAGE = re.compile(
+    r"(?:^|/)(?:api|graphql|fav\w*|watch\w*|save\w*|compare|share|track\w*|login|report|static|cdn|img|images?)(?:/|$)",
+    re.I,
+)
+_QUOTED = re.compile(r"[\"'](https?://[^\"'\s<>]+|/[^\"'\s<>]*)[\"']")
+_ASSET = re.compile(r"\.(?:jpe?g|png|webp|gif|svg|avif|js|css|json)(?:$|\?)", re.I)
+
+
+def _links_by_id(items: list[dict[str, Any]], page_html: str, base_url: str) -> list[dict[str, Any]]:
+    """Entries the page opens by script have no link in their HTML, but the page usually names each one's
+    address elsewhere (a data script, a JSON blob): find the same-site page address that contains the id."""
+    todo = [i for i in items if not i.get("url") and len(str(i.get("id") or "")) >= 6]
+    if not todo:
+        return items
+    text = page_html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/")
+    here = _site(urlsplit(base_url).hostname)
+    cands: set[str] = set()
+    for m in _QUOTED.finditer(text):
+        try:
+            url = urljoin(base_url, m.group(1))
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if not _ASSET.search(url) and _site(parts.hostname) == here and not _NOT_PAGE.search(parts.path):
+            cands.add(url)
+    for item in todo:
+        ident = str(item["id"])
+        best: tuple[tuple[bool, bool, int], str] | None = None
+        for url in cands:
+            if ident not in url:
+                continue
+            parts = urlsplit(url)
+            rank = (ident in parts.path, not parts.query, len(parts.path))
+            if best is None or rank > best[0]:
+                best = (rank, url)
+        if best:
+            item["url"] = best[1]
+    return items
 
 
 def _site(host: str | None) -> str:

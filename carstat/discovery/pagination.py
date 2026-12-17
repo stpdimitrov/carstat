@@ -211,8 +211,11 @@ async def paginate(
     total, evidence = detect_total_pages(first.raw, str(first.meta.get("final_url") or url), len(items) or None)
     found = f"site shows {total} pages ({evidence}); " if total else ""
     auto = max_pages == 0
+    # a pager shows only a window of page numbers (1 2 3 ... next): its highest number is a floor, so in
+    # "all" mode keep following real next links past it; "page x of y" and result counts are exact
+    floor = evidence == "pager"
     if auto:
-        max_pages = min(total, cap) if total else cap
+        max_pages = cap if floor or not total else min(total, cap)
         if total and total > cap:
             found += f"capped at {cap} (CARSTAT_MAX_PAGES_CAP); "
     if max_pages <= 1:
@@ -241,7 +244,7 @@ async def paginate(
             nxt = None if nxt in seen else nxt
             synth = nxt is not None
         if not nxt:
-            stop = "no next page"
+            stop = "reached the last page" if total and len(pages) >= total else "no next page"
             break
         seen.add(nxt)
         res = await router.fetch(page_req.model_copy(update={"url": nxt}))
@@ -278,7 +281,11 @@ async def paginate(
             stop = f"entries end on page {len(pages)}"
             break
     else:
-        stop = "reached the last page" if auto and total and len(pages) >= total else f"stopped at {max_pages} pages"
+        stop = (
+            "reached the last page"
+            if auto and total and not floor and len(pages) >= total
+            else f"stopped at {max_pages} pages"
+        )
     note = f"{found}{len(pages)} page(s), {len(merged)} items; {stop}"
     return first.model_copy(
         update={
