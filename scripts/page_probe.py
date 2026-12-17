@@ -62,6 +62,7 @@ async def main() -> None:
     ap.add_argument("--route", default="http", choices=["http", "browser"])
     ap.add_argument("--query", default="")
     ap.add_argument("--save")
+    ap.add_argument("--html", action="store_true", help="also print the first entry's and the pager's HTML")
     a = ap.parse_args()
 
     from carstat.app import build_app
@@ -91,6 +92,23 @@ async def main() -> None:
         "total_pages": detect_total_pages(raw, final, len(items or []) or None) if raw else None,
         "groups": groups(raw, final) if raw else [],
     }
+    if raw and a.html:
+        from lxml import etree
+        from lxml import html as lxml_html
+
+        from carstat.extract.items import _best_group, decode_html
+
+        doc = lxml_html.fromstring(decode_html(raw))
+        for bad in doc.xpath("//script|//style|//noscript|//template|//svg"):
+            bad.drop_tree()
+        group = _best_group(doc)
+        out["item_html"] = etree.tostring(group[0], encoding="unicode")[:6000] if group else None
+        pagers = doc.xpath(
+            "//*[contains(translate(@class,'PAGINATON','paginaton'),'pagina') or @role='navigation' "
+            "or contains(@aria-label,'agination')]"
+        )
+        out["pager_html"] = [etree.tostring(p, encoding="unicode")[:2500] for p in pagers[:2]]
+        out["item_urls"] = [i.get("url") for i in (items or []) if isinstance(i, dict)]
     if raw:
         forms = read_forms(raw, final)
         out["forms"] = [

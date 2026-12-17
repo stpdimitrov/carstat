@@ -58,6 +58,8 @@ def judge(res: Any, query: str) -> dict[str, Any]:
     else:
         row["verdict"] = "blocked"
     row["why"] = (res.meta.get("site_search") or "")[:400]
+    row["pagination"] = res.meta.get("pagination")
+    row["urls"] = [i.get("url") for i in items if isinstance(i, dict)][:50]
     row["route"] = res.route.label if res.route else None
     row["last_attempts"] = [f"{a.route.label}:{a.outcome.value} {a.detail[:80]}" for a in res.attempts[-3:]]
     return row
