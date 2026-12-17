@@ -65,6 +65,7 @@ def to_request(body: JobIn) -> FetchRequest:
         learn=body.learn,
         max_route=Route[body.max_route.upper()],
         max_pages=body.max_pages,
+        filters=body.filters,
     )
 
 

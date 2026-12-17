@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from carstat.discovery.query import Filters
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
@@ -60,6 +62,9 @@ class FetchRequest(BaseModel):
     # Listing pages: follow the site's next-page links up to this many pages, items merged into one result.
     # 0 = all: the total read from page 1 (pager, "page X of Y", result count), capped by CARSTAT_MAX_PAGES_CAP.
     max_pages: int = Field(default=0, ge=0, le=1000)
+    # Narrow listed items: words that must appear, year / price ranges. With site+query, parsed from the query
+    # ('from 2020 to 2024', 'under 500') and these explicit fields win.
+    filters: Filters | None = None
     max_route: Route = Route.STEALTH  # caller's ceiling: rungs above it never run for this request
     # Set by the worker pool, never stored: rungs above it escalate to a heavier pool (ESCALATE + next_route).
     pool_max: Route | None = Field(default=None, exclude=True)
