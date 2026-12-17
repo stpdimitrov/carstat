@@ -177,7 +177,16 @@ def _items(res: FetchResult) -> list[Any] | None:
 
 
 def _key(item: Any) -> str:
-    return str(item.get("url") or item) if isinstance(item, dict) else str(item)
+    return str(item.get("url") or item.get("id") or item) if isinstance(item, dict) else str(item)
+
+
+def _shape(item: Any) -> str:
+    """What kind of entry: the first path word of its link (/offer-123-x -> 'offer'), '-' without a link."""
+    url = item.get("url") if isinstance(item, dict) else None
+    if not url:
+        return "-"
+    seg = next((p for p in urlsplit(str(url)).path.split("/") if p), "")
+    return re.sub(r"[-_]?\d.*$", "", seg).lower()
 
 
 async def paginate(
@@ -220,11 +229,17 @@ async def paginate(
     page, base = first, str(first.meta.get("final_url") or url)
     stop = "no next page"
     page_req = req.model_copy(update={"query": None, "max_pages": 1})
+    synth = False
+    kinds = {_shape(i) for i in items}
     while len(pages) < max_pages:
         nxt = find_next_page(page.raw or b"", base, seen)
-        if not nxt and total and len(pages) < total:  # count shown, pages linked only by script
+        # count shown but pages linked only by script; or no pager in the HTML at all under a full page:
+        # try the page's own page parameter (kept only while it brings new entries of the same kind)
+        guess = (total and len(pages) < total) or (not total and (synth or len(pages) == 1) and len(items) >= 10)
+        if not nxt and guess:
             nxt = page_url(url, len(pages) + 1, first.raw)
             nxt = None if nxt in seen else nxt
+            synth = nxt is not None
         if not nxt:
             stop = "no next page"
             break
@@ -242,6 +257,9 @@ async def paginate(
         new = [i for i in got if _key(i) not in keys]
         if not new:
             stop = f"page {len(pages) + 1} had no new items"
+            break
+        if sum(_shape(i) in kinds for i in new) * 2 < len(new):
+            stop = f"page {len(pages) + 1} lists something else (no more entries)"
             break
         seen.add(final)
         pages.append(nxt)

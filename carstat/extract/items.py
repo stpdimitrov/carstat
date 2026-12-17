@@ -21,7 +21,7 @@ import re
 from collections import defaultdict
 from statistics import median
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -44,8 +44,12 @@ _CUR = r"(?:[$€£¥₹₽]|\b(?:USD|EUR|GBP|BGN|CHF|JPY|CAD|AUD|PLN|RON|SEK|NO
 # 29,950 / 29.950 / 29 950 / 1'250.50 / 75 — groups of three only, so "29,950 1 06" stops at 29,950
 _NUM = r"(?:\d{1,3}(?:[.,' \u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d))"
 # symbol/code first ("$ 1,250", "EUR 75") is the safer read; number first ("75 €") as a fallback
-_PRICES = (re.compile(rf"{_CUR}\s?{_NUM}"), re.compile(rf"(?<![\w.,-]){_NUM}\s?(?:{_CUR}|лв\.?)"))
+_LOCAL_CUR = r"(?:лв\.?|zł|z\u0142|Kč|kr\.?|lei|Ft|₺|₴|\u0440\u0443\u0431\.?|\u0433\u0440\u043d\.?)"
+_PRICES = (re.compile(rf"{_CUR}\s?{_NUM}"), re.compile(rf"(?<![\w.,-]){_NUM}\s?(?:{_CUR}|{_LOCAL_CUR})"))
 _LABEL = re.compile(r"^\s*([^\W\d_][\w .#/()-]{0,40}?)\s*:\s*(\S.{0,200}?)\s*$", re.S)
+
+
+_TRACK = re.compile(r"track|testid|test-id|position|index|impression|analytics|gtm|ga-|event|source|orientation", re.I)
 
 
 def _text(el: Any) -> str:
@@ -142,6 +146,12 @@ def _pairs(el: Any) -> dict[str, str]:
             dd = dt.getnext()
             if dd is not None and dd.tag == "dd":
                 out.setdefault(_key(_text(dt)), _text(dd))
+    for node in el.iter():  # fields the page names itself: data-parameter="year", itemprop="price", ...
+        if not isinstance(node.tag, str):
+            continue
+        name = node.get("data-parameter") or node.get("data-field") or node.get("data-name") or node.get("itemprop")
+        if name and len(node) <= 3 and (v := _text(node) or node.get("content") or ""):
+            out.setdefault(_key(name), v[:200])
     for tr in el.iter("tr"):
         cells = [c for c in tr if c.tag in ("th", "td")]
         if len(cells) == 2:
@@ -171,6 +181,7 @@ def _item(el: Any, base: str) -> dict[str, Any]:
     repeated = main is not None and counts[main] > 1
     title = None
     url = None
+    js_link = False
     for h in el.iter("h1", "h2", "h3", "h4", "h5", "h6"):
         t = _text(h)
         if t:
@@ -180,6 +191,8 @@ def _item(el: Any, base: str) -> dict[str, Any]:
                 a = next((x for x in h.iterancestors() if x.tag == "a"), None)
             if a is not None and a.get("href"):
                 url = a.get("href")
+            elif a is not None:
+                js_link = True  # the title opens the entry by script: other links are not the entry
             break
     if title is None and links:
         own = [x for x in links if x.get("href").strip() == main] if repeated else links
@@ -194,7 +207,7 @@ def _item(el: Any, base: str) -> dict[str, Any]:
     if title is None:
         img = next(el.iter("img"), None)
         title = (img.get("alt") or None) if img is not None else None
-    if url is None and links:
+    if url is None and links and not js_link:
         url = main if repeated else links[0].get("href")
     text = _text(el)
     item: dict[str, Any] = {"title": title, "url": urljoin(base, url.strip()) if url else None}
@@ -212,6 +225,12 @@ def _item(el: Any, base: str) -> dict[str, Any]:
     for k, v in _pairs(el).items():
         if k not in item and v:
             item[k] = v
+    # the entry's own data-* attributes (data-price="29950", data-first-registration="07-2018"), minus tracking
+    for k, v in el.attrib.items():
+        if k.startswith("data-") and v and len(v) <= 80 and not _TRACK.search(k):
+            item.setdefault(_key(k[5:]), v)
+    if not item.get("url"):
+        item.setdefault("id", el.get("data-guid") or el.get("data-id") or el.get("id"))
     item["text"] = text[:500]
     return {k: v for k, v in item.items() if v not in (None, "")}
 
@@ -270,4 +289,18 @@ def extract_items(page_html: str | bytes, base_url: str) -> list[dict[str, Any]]
     cards = [c for c in cards if c.get("title") or c.get("url")]
     table = _table_items(doc, base_url)
     items = table if len(table) >= len(cards) else cards  # a real table keeps its column names
+    items = _same_site(items, base_url)
     return items if len(items) >= MIN_ITEMS else []
+
+
+def _site(host: str | None) -> str:
+    parts = (host or "").lower().removeprefix("www.").split(".")
+    return ".".join(parts[-3:] if len(parts) > 2 and len(parts[-2]) <= 3 else parts[-2:])  # co.uk, com.au
+
+
+def _same_site(items: list[dict[str, Any]], base_url: str) -> list[dict[str, Any]]:
+    """Drop entries that lead to another site (a news teaser or ad slot among the listings),
+    when most entries stay on this one."""
+    here = _site(urlsplit(base_url).hostname)
+    on = [i for i in items if not i.get("url") or _site(urlsplit(i["url"]).hostname) == here]
+    return on if len(on) * 2 >= len(items) else items

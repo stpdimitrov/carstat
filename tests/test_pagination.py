@@ -141,3 +141,34 @@ async def test_count_without_links_uses_page_param():
     res, _ = await ss.fetch(Router([site], MemoryProfileStore()), FetchRequest(url="https://s.example/lst"))
     assert site.urls == ["https://s.example/lst", "https://s.example/lst?page=2", "https://s.example/lst?page=3"]
     assert len(res.data["items"]) == 9
+
+
+async def test_stops_when_next_page_lists_other_things():
+    class SeoTail(Pages):
+        async def run(self, req, profile):
+            from carstat.extract.items import extract_items
+
+            self.urls.append(req.url)
+            n = int(req.url.rstrip("/").rsplit("/", 1)[1]) if "/page/" in req.url else 1
+            body = listing(n, 4)
+            if n == 3:
+                body = body.replace("/acme/x/", "/lst/acme/seo-")
+            data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, req.url)}
+            return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=req.url, status_code=200)
+
+    res, _ = await ss.fetch(Router([SeoTail(4)], MemoryProfileStore()), FetchRequest(url="https://s.example/acme/"))
+    assert len(res.data["items"]) == 6 and "lists something else" in res.meta["pagination"]
+
+
+def test_items_from_other_sites_and_script_links_and_data_attributes():
+    from carstat.extract.items import extract_items
+
+    cards = "".join(
+        f'<article data-guid="g{i}" data-price="{i}9950" data-first-registration="07-201{i}" data-testid="x">'
+        f'<a class="t"><h2>Acme 540 {i}</h2></a><a href="/dealer/d{i}">Dealer {i}</a><p>€ {i}9,950</p></article>'
+        for i in range(4)
+    )
+    news = '<article><a href="https://news.example/x"><h2>Some news headline here</h2></a><p>text text</p></article>'
+    items = extract_items(f"<html><body><div>{cards}{news}</div></body></html>", "https://www.cars.example/l")
+    assert len(items) == 4 and all("url" not in i for i in items)  # never the dealer link
+    assert items[0]["id"] == "g0" and items[0]["first_registration"] == "07-2010" and "testid" not in items[0]
