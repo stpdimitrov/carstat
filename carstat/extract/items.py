@@ -30,13 +30,19 @@ MIN_ITEMS = 3
 MAX_ITEMS = 200
 # no "form": many listings sit inside one (compare / mark checkboxes on every entry)
 _SKIP_ANCESTORS = {"nav", "header", "footer", "aside", "select", "noscript"}
-_SKIP_HINT = re.compile(r"\b(?:nav|menu|breadcrumb|footer|header|pagination|pager|tabs?|social|share|cookie)\b", re.I)
+# a class/id token that names page chrome: "nav", "main-menu", "footer-links", "breadcrumbs" (not "[&_tab]:x")
+_SKIP_HINT = re.compile(
+    r"(?:^|\s)(?:[a-z0-9]+[-_])?(?:nav|navbar|navigation|menu|breadcrumbs?|footer|header|pagination|pager|tabs?|"
+    r"social|share|cookies?)(?:[-_][a-z0-9-]+)?(?=\s|$)",
+    re.I,
+)
 _DROP = ("script", "style", "noscript", "template", "svg")
 _WS = re.compile(r"\s+")
 _CHARSET = re.compile(rb"""<meta[^>]+charset=["']?([\w-]+)""", re.I)
 _XML_DECL = re.compile(r"^\s*<\?xml[^>]*\?>")
 _CUR = r"(?:[$€£¥₹₽]|\b(?:USD|EUR|GBP|BGN|CHF|JPY|CAD|AUD|PLN|RON|SEK|NOK|DKK|CZK|HUF|TRY|RUB|INR|CNY)\b)"
-_NUM = r"\d(?:[\d.,' ]*\d)?"
+# 29,950 / 29.950 / 29 950 / 1'250.50 / 75 — groups of three only, so "29,950 1 06" stops at 29,950
+_NUM = r"(?:\d{1,3}(?:[.,' \u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d))"
 # symbol/code first ("$ 1,250", "EUR 75") is the safer read; number first ("75 €") as a fallback
 _PRICES = (re.compile(rf"{_CUR}\s?{_NUM}"), re.compile(rf"(?<![\w.,-]){_NUM}\s?(?:{_CUR}|лв\.?)"))
 _LABEL = re.compile(r"^\s*([^\W\d_][\w .#/()-]{0,40}?)\s*:\s*(\S.{0,200}?)\s*$", re.S)
@@ -57,7 +63,9 @@ def _sig(el: Any) -> tuple[str, str]:
 
 
 def _skipped(el: Any) -> bool:
-    for a in el.iterancestors():
+    for depth, a in enumerate(el.iterancestors()):
+        if depth > 8:  # a page-level wrapper class ("has-header") says nothing about the list
+            break
         if a.tag in _SKIP_ANCESTORS:
             return True
         hint = f"{a.get('id') or ''} {a.get('class') or ''} {a.get('role') or ''}"
@@ -101,20 +109,30 @@ def _best_group(doc: Any) -> list[Any]:
                 continue
             # many items with substantial text wins; nested richness (images, several fields) breaks ties
             richness = median([len(list(m.iter())) for m in members])
-            score = len(members) * min(med, 400) * (1 + min(richness, 40) / 40)
+            score = len(members) ** 1.5 * min(med, 300) * (1 + min(richness, 40) / 40)
             if score > best[0]:
                 best = (score, members)
     return best[1]
 
 
+_ICON = re.compile(r"\.svg(?:$|\?)|icon|logo|sprite|badge|flag|spacer|pixel|blank\.", re.I)
+
+
 def _image(el: Any, base: str) -> str | None:
+    """The entry's photo: skips icons, logos, badges and SVGs (a 'TOP' ribbon is not the picture)."""
+    fallback = None
     for img in el.iter("img"):
-        src = img.get("src") or img.get("data-src") or img.get("data-original") or img.get("data-lazy-src")
-        if not src and img.get("srcset"):
+        src = img.get("data-src") or img.get("data-original") or img.get("data-lazy-src") or img.get("src")
+        if (not src or src.startswith("data:")) and img.get("srcset"):
             src = img.get("srcset").split(",")[0].split()[0]
-        if src and not src.startswith("data:"):
-            return str(urljoin(base, str(src).strip()))
-    return None
+        if not src or src.startswith("data:"):
+            continue
+        url = str(urljoin(base, str(src).strip()))
+        if _ICON.search(url) or _ICON.search(img.get("class") or ""):
+            fallback = fallback or url
+            continue
+        return url
+    return fallback
 
 
 def _pairs(el: Any) -> dict[str, str]:
@@ -144,6 +162,13 @@ def _pairs(el: Any) -> dict[str, str]:
 
 def _item(el: Any, base: str) -> dict[str, Any]:
     links = _links(el)
+    # the entry's own link is the one it repeats (photo, title, "more details"); a seller or shop link
+    # inside the entry appears less often
+    counts: dict[str, int] = defaultdict(int)
+    for x in links:
+        counts[x.get("href").strip()] += 1
+    main = max(counts, key=lambda h: (counts[h], -list(counts).index(h))) if counts else None
+    repeated = main is not None and counts[main] > 1
     title = None
     url = None
     for h in el.iter("h1", "h2", "h3", "h4", "h5", "h6"):
@@ -157,13 +182,20 @@ def _item(el: Any, base: str) -> dict[str, Any]:
                 url = a.get("href")
             break
     if title is None and links:
-        a = max(links, key=lambda x: len(_text(x)))
-        title, url = _text(a) or None, a.get("href")
+        own = [x for x in links if x.get("href").strip() == main] if repeated else links
+        texts = [t for t in (_text(x) for x in own) if t]
+        if repeated and texts:
+            title = texts[0]  # a "more details" link to the same place usually comes after the title
+        else:
+            a = max(links, key=lambda x: len(_text(x)))
+            title, url = _text(a) or None, a.get("href")
+        if title is None:
+            title = next((i.get("alt") for x in own for i in x.iter("img") if i.get("alt")), None)
     if title is None:
         img = next(el.iter("img"), None)
         title = (img.get("alt") or None) if img is not None else None
     if url is None and links:
-        url = links[0].get("href")
+        url = main if repeated else links[0].get("href")
     text = _text(el)
     item: dict[str, Any] = {"title": title, "url": urljoin(base, url.strip()) if url else None}
     for p in el.iter("p"):

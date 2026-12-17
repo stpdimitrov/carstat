@@ -114,3 +114,30 @@ async def test_all_pages_mode_uses_detected_total_and_cap():
         r, FetchRequest(url="https://s.example/acme/"), first, "https://s.example/acme/", max_pages=0, cap=2
     )
     assert len(capped.meta["pages"]) == 2 and "capped at 2" in capped.meta["pagination"]
+
+
+def test_page_url_when_pages_are_buttons():
+    from carstat.discovery.pagination import page_url
+
+    assert page_url("https://s.example/lst/acme/540", 2) == "https://s.example/lst/acme/540?page=2"
+    assert page_url("https://s.example/l?sort=age&page=2", 3) == "https://s.example/l?sort=age&page=3"
+    assert page_url("https://s.example/acme/page/2/", 3) == "https://s.example/acme/page/3/"
+    assert page_url("https://s.example/l", 2, b'<a href="/x?pg=5">') == "https://s.example/l?pg=2"
+
+
+async def test_count_without_links_uses_page_param():
+    class Buttons(Pages):
+        async def run(self, req, profile):
+            from carstat.extract.items import extract_items
+
+            self.urls.append(req.url)
+            n = int(req.url.split("page=")[1]) if "page=" in req.url else 1
+            body = listing(n, 3, "rel").replace('rel="next"', 'rel="nofollow"')
+            body = body.replace("</body>", "<p>Showing 1-3 of 9 results</p><button>Next</button></body>")
+            data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, req.url)}
+            return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=req.url, status_code=200)
+
+    site = Buttons(last=3)
+    res, _ = await ss.fetch(Router([site], MemoryProfileStore()), FetchRequest(url="https://s.example/lst"))
+    assert site.urls == ["https://s.example/lst", "https://s.example/lst?page=2", "https://s.example/lst?page=3"]
+    assert len(res.data["items"]) == 9

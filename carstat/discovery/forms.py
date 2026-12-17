@@ -41,6 +41,14 @@ _SEARCH_WORDS = re.compile(
 )
 
 
+# forms that do something other than search: never filled, never submitted
+_NOT_SEARCH = re.compile(
+    r"subscri|abonam|newsletter|log-?in|sign-?in|sign-?up|regist|passw|e-?mail|phone|comment|message|feedback|"
+    r"contact|report|abuse|compare|print|checkout|cart|basket|order|payment|(?:^|[_-])(?:name|title|subject)$",
+    re.I,
+)
+
+
 def _norm(s: str | None) -> str:
     return " ".join(_COUNT.sub("", (s or "")).lower().split())
 
@@ -142,7 +150,9 @@ def read_forms(page: str | bytes, page_url: str) -> list[Form]:
                 fields.append(Field(name, "select", value.strip(), opts, hint))
                 continue
             typ = (el.get("type") or "text").lower() if el.tag == "input" else "text"
-            if typ == "hidden":
+            if typ in ("password", "email"):
+                fields.append(Field(name, "password", "", hint=hint))
+            elif typ == "hidden":
                 if not el.get("value") and _GUARD.search(name):
                     guarded = True
                 fields.append(Field(name, "hidden", el.get("value") or "", hint=hint))
@@ -150,8 +160,11 @@ def read_forms(page: str | bytes, page_url: str) -> list[Form]:
                 fields.append(Field(name, "number" if typ == "number" else "text", el.get("value") or "", hint=hint))
             elif typ in ("checkbox", "radio") and el.get("checked") is not None:
                 fields.append(Field(name, "other", el.get("value") or "on", hint=hint))
-        if guarded or not fields:
+        visible = [x for x in fields if x.kind != "hidden"]
+        if guarded or not visible or any(x.kind == "password" for x in fields):
             continue
+        if _NOT_SEARCH.search(form.get("action") or "") or any(_NOT_SEARCH.search(x.name) for x in visible):
+            continue  # a sign-in, subscribe, "save this search", contact or compare form
         action = urljoin(page_url, form.get("action") or page_url).split("#")[0]
         if urlsplit(action).hostname != urlsplit(page_url).hostname:
             continue

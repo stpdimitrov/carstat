@@ -17,7 +17,7 @@ import logging
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -157,6 +157,19 @@ def json_total(data: Any) -> dict[str, int]:
     return found
 
 
+def page_url(url: str, n: int, raw: bytes | str = b"") -> str:
+    """The URL of page n when the page shows how many pages there are but links them only by script
+    (buttons): the page's own page parameter if any link uses one, else ?page=n."""
+    u = urlsplit(url)
+    if _PAGE_IN_PATH.search(u.path):
+        return u._replace(path=_PAGE_IN_PATH.sub(lambda m: m.group(0).replace(m.group(1), str(n)), u.path)).geturl()
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    found = re.search(r"[?&;](" + "|".join(_PAGE_PARAMS) + r")=\d+", text, re.I)
+    name = found.group(1) if found else "page"
+    q = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k.lower() != name.lower()]
+    return u._replace(query=urlencode([*q, (name, str(n))])).geturl()
+
+
 def _items(res: FetchResult) -> list[Any] | None:
     data = res.data if isinstance(res.data, dict) else None
     items = data.get("items") if data else None
@@ -209,6 +222,9 @@ async def paginate(
     page_req = req.model_copy(update={"query": None, "max_pages": 1})
     while len(pages) < max_pages:
         nxt = find_next_page(page.raw or b"", base, seen)
+        if not nxt and total and len(pages) < total:  # count shown, pages linked only by script
+            nxt = page_url(url, len(pages) + 1, first.raw)
+            nxt = None if nxt in seen else nxt
         if not nxt:
             stop = "no next page"
             break
