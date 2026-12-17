@@ -218,3 +218,21 @@ def test_script_opened_entries_get_their_link_from_the_page_data():
     page = f'<html><body><div>{cards}</div><script id="data" type="application/json">[{blob}]</script></body></html>'
     items = extract_items(page, "https://www.cars.example/lst")
     assert [i["url"] for i in items] == [f"https://www.cars.example/offers/acme-540-{g}" for g in ids]
+
+
+def test_script_opened_entries_beat_a_block_of_link_lists():
+    from carstat.extract.items import extract_items
+
+    cards = "".join(
+        f'<article class="card" data-guid="g{i:04d}-x"><h2>Acme 540 d Touring {i}</h2><p>€ {i}9,950 · 07/2021</p>'
+        f"<span>Diesel</span><span>140 kW</span></article>"
+        for i in range(20)
+    )
+    seo = "".join(
+        f'<div class="links"><h3>Group {g}</h3><ul><li><a href="/lst/acme/{g}a">Acme 540 {g} one</a></li>'
+        f'<li><a href="/lst/acme/{g}b">Acme 540 {g} two</a></li></ul></div>'
+        for g in range(6)
+    )
+    page = f'<html><body><div class="results">{cards}</div><div class="seo">{seo}</div></body></html>'
+    items = extract_items(page, "https://www.cars.example/lst")
+    assert len(items) == 20 and items[0]["id"] == "g0000-x"

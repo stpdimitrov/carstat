@@ -86,6 +86,11 @@ def _links(el: Any) -> list[Any]:
     ]
 
 
+def _entry_id(el: Any) -> str | None:
+    v = el.get("data-guid") or el.get("data-id") or el.get("id")
+    return v or None
+
+
 def _best_group(doc: Any) -> list[Any]:
     best: tuple[float, list[Any]] = (0.0, [])
     for parent in doc.iter():
@@ -104,8 +109,11 @@ def _best_group(doc: Any) -> list[Any]:
                 continue
             if _skipped(parent) or _SKIP_HINT.search(f"{parent.get('id') or ''} {parent.get('class') or ''}"):
                 continue
-            with_link = [m for m in members if _links(m)]
-            if len(with_link) < max(MIN_ITEMS, len(members) * 0.6):
+            # an entry opens by its link, or by script from its own id (data-guid / data-id, unique per entry)
+            ids = [_entry_id(m) for m in members]
+            unique = {i for i in ids if i and ids.count(i) == 1}
+            opened = [m for m, i in zip(members, ids, strict=True) if _links(m) or i in unique]
+            if len(opened) < max(MIN_ITEMS, len(members) * 0.6):
                 continue
             lens = [len(_text(m)) for m in members]
             med = median(lens)
@@ -236,7 +244,7 @@ def _item(el: Any, base: str) -> dict[str, Any]:
         if (len(vd) >= 2 and len(vd) * 2 >= len(v) and vd in digits) or (not vd and len(v) >= 3 and v.lower() in low):
             item.setdefault(_key(k[5:]), v)
     if not item.get("url"):
-        item.setdefault("id", el.get("data-guid") or el.get("data-id") or el.get("id"))
+        item.setdefault("id", _entry_id(el))
     item["text"] = text[:500]
     return {k: v for k, v in item.items() if v not in (None, "")}
 
