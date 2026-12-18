@@ -114,6 +114,20 @@ def test_words_on_a_browsed_category_path_count_as_matched():
     assert res.status == JobStatus.DONE
 
 
+def test_transliterated_words_on_a_browsed_path_count_as_matched():
+    from carstat.discovery.site_search import translit
+
+    word = "\u0430\u043a\u043c\u0435"  # Cyrillic for acme
+    path = translit(word).lower()
+    res, _ = check(
+        result([{"title": "model 1"}, {"title": "model 2"}], browsed_url=f"https://x.example/{path}/"),
+        Filters(words=[word]),
+        min_match_rate=0.6,
+        count_tolerance=0.15,
+    )
+    assert res.status == JobStatus.DONE
+
+
 def test_count_mismatch_is_held_and_can_be_skipped():
     items = [{"title": f"Acme {i}"} for i in range(3)]
     raw = b"<html><body><p>Found 120 results</p></body></html>"

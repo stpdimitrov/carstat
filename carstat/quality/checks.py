@@ -121,8 +121,16 @@ def check(
     # 1. every item matches the query
     if f is not None and (f.words or f.has_ranges) and "match" not in skip:
         on_path = _path_words(res.meta.get("browsed_url"))  # only a browsed category page, never a search URL
-        need = Filters(**{**f.model_dump(), "words": [w for w in f.words if w not in on_path]})
-        keep = [i for i in items if item_matches(i, need)]
+        from carstat.discovery.site_search import translit  # paths are built from transliterated words
+
+        left = [w for w in f.words if w not in on_path and translit(w).lower() not in on_path]
+        ranges = Filters(**{**f.model_dump(), "words": []})
+
+        def fits(i: Any) -> bool:  # a word as typed or transliterated (бмв -> bmv), then the ranges
+            text = str(i).lower()
+            return all(w in text or translit(w) in text for w in left) and item_matches(i, ranges)
+
+        keep = [i for i in items if fits(i)]
         rep.matched = len(keep)
         rate = len(keep) / len(items) if items else 1.0
         if items and rate < min_match_rate:
