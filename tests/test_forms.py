@@ -114,3 +114,66 @@ def test_form_fields_encode_in_the_page_charset():
     filled = best_fill(read_forms(FORM_PAGE, "https://cars.example/s"), parse("Acme"))
     body = urlencode([("t", "Марка")], encoding=filled.form.encoding)
     assert dict(parse_qsl(body, encoding="cp1251")) == {"t": "Марка"}
+
+
+def _ad(i, title):
+    return f'<div class="item"><h3><a href="/obiava-{i:08d}">{title}</a></h3><div class="price">{i} 000 €</div></div>'
+
+
+RE_HOME = (
+    "<html><body><div class='top'><a href='/search'>Търсене</a> <a href='/search/kupuva'>Купува</a></div>"
+    "<p>Продажби: <a href='/obiavi/prodazhbi/grad-sofiya/mezonet'>Мезонети (38 637)</a></p>"
+    "<p>Наеми: <a href='/obiavi/naemi/grad-sofiya/mezonet'>Мезонети</a></p></body></html>"
+)
+WANTED_FORM = "<form action='/search/kupuva/find'><input name='q' placeholder='Търсене'></form>"
+WANTED = (
+    "<div class='list'>"
+    + "".join(
+        _ad(i, t)
+        for i, t in enumerate(["Купува мезонет", "Купува къща", "Купува офис", "Купува гараж", "Купува парцел"])
+    )
+    + "</div>"
+)
+SALES = "<div class='list'>" + "".join(_ad(i, f"Продава мезонет София {i}") for i in range(6)) + "</div>"
+
+
+class EstateSite(Site):
+    def __init__(self, home=RE_HOME):
+        super().__init__()
+        self.urls, self.home = [], home
+
+    async def run(self, req, profile):
+        from carstat.extract.items import extract_items
+
+        self.urls.append(req.url)
+        pages = {
+            "https://re.example/search/kupuva": WANTED_FORM,
+            "https://re.example/search/kupuva/find?q=%D0%BC%D0%B5%D0%B7%D0%BE%D0%BD%D0%B5%D1%82": WANTED,
+            "https://re.example/obiavi/prodazhbi/grad-sofiya/mezonet": SALES,
+        }
+        body = pages.get(req.url, self.home)
+        final = req.url if req.url in pages else "https://re.example/"
+        data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, final)}
+        return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=final, status_code=200)
+
+
+async def test_category_link_beats_a_side_search_page_and_a_stray_match_is_not_a_result():
+    from carstat.core.router import SiteProfile
+
+    store = MemoryProfileStore()
+    await store.put(SiteProfile(domain="re.example", search_form_page="https://re.example/search/kupuva"))
+    site = EstateSite()
+    r = Router([Catalog(), site], store)
+    res, url = await ss.fetch(r, FetchRequest(site="re.example", query="мезонет"))
+    assert res.status == JobStatus.DONE and url == "https://re.example/obiavi/prodazhbi/grad-sofiya/mezonet"
+    assert len(res.data["items"]) == 6 and "browsed" in res.meta["site_search"]
+    assert (await store.get("re.example")).search_form_page is None  # the wanted-ads form is forgotten
+    assert not any("kupuva/find" in u for u in site.urls)  # a free-text side form waits for category links
+
+
+async def test_a_form_whose_results_mostly_miss_the_words_is_not_a_result():
+    site = EstateSite(home="<html><body><a href='/search/kupuva'>Търсене Купува</a></body></html>")
+    r = Router([Catalog(), site], MemoryProfileStore())
+    res, url = await ss.fetch(r, FetchRequest(site="re.example", query="мезонет"))
+    assert res.status == JobStatus.NEEDS_HUMAN and url is None
+    assert "1/5 items name the words" in res.meta["site_search"]

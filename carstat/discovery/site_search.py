@@ -15,7 +15,7 @@ import json
 import logging
 import re
 from typing import Any
-from urllib.parse import quote_plus, urlencode, urljoin, urlsplit
+from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -53,8 +53,10 @@ def clean_query(q: str) -> str:
 
 
 def apply(template: str, query: str) -> str:
-    """Fill a search URL template: {query} (form-encoded), {query_path} (word/word), {query_slug} (word-word)."""
-    words = [quote_plus(w) for w in clean_query(query).lower().split()]
+    """Fill a search URL template: {query} (form-encoded, as typed), {query_path} (word/word) and
+    {query_slug} (word-word), both transliterated to Latin letters."""
+    # path slugs are written in Latin letters on most sites: /mezonet for "мезонет"
+    words = [quote_plus(translit(w)) for w in clean_query(query).lower().split()]
     # unescape: JSON-LD in HTML often carries "&amp;" (also repairs templates saved before this fix)
     return (
         html.unescape(template)
@@ -206,12 +208,27 @@ def landed_on_home(res: FetchResult, requested: str, home: FetchResult | None) -
     return False
 
 
-_TOKEN = re.compile(r"[a-z0-9]+")
+_TOKEN = re.compile(r"[^\W_]+", re.U)  # any script: "мезонет", "straße", "550"
 _DETAIL_ID = re.compile(r"\d{6,}")  # a long id in the path: one entry, not a listing
+_COUNTED = re.compile(r"\(\s*\d[\d\s.,]*\)\s*$")  # "Lamps (1 250)": a category with its count
+# Cyrillic -> Latin the way sites write it in their paths (/mezonet, /dvustaen, /zhilishta)
+_CYR = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяєіїґ"
+_LAT_WORDS = "a b v g d e e zh z i y k l m n o p r s t u f h ts ch sh sht a y y e yu ya ye i yi g"
+_LAT = _LAT_WORDS.split()
+_TRANSLIT = str.maketrans(dict(zip(_CYR, _LAT, strict=True)))
+
+
+def translit(word: str) -> str:
+    return word.lower().translate(_TRANSLIT)
 
 
 def _tokens(q: str) -> list[str]:
     return [t for t in _TOKEN.findall(clean_query(q).lower()) if len(t) >= 2]
+
+
+def _named(token: str, words: set[str]) -> bool:
+    """A query word is named by a link when its path or text has it as typed or transliterated."""
+    return token in words or translit(token) in words
 
 
 def find_query_links(page: str | bytes, base_url: str, query: str) -> list[tuple[str, set[str]]]:
@@ -227,27 +244,35 @@ def find_query_links(page: str | bytes, base_url: str, query: str) -> list[tuple
         return []
     want = _tokens(query)
     host = urlsplit(base_url).hostname
-    # the page's own listed items are single entries (detail pages), not lists of what was asked for
-    entries = {i.get("url") for i in extract_items(text, base_url) if isinstance(i, dict)}
-    scored: dict[str, tuple[int, int, set[str]]] = {}
+    # the page's own listed items are usually single entries (detail pages), not lists of what was asked
+    # for: they rank after other links. A listed link that shows a count ("Мезонети в София (38637)") is a
+    # category, and an ad with a long id in its path is dropped below.
+    entries = {
+        i.get("url")
+        for i in extract_items(text, base_url)
+        if isinstance(i, dict) and not _COUNTED.search(str(i.get("title") or i.get("text") or ""))
+    }
+    scored: dict[str, tuple[int, bool, int, set[str]]] = {}
     for a in doc.iter("a"):
         href = (a.get("href") or "").strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
         url = urljoin(base_url, href).split("#")[0]
         u = urlsplit(url)
-        if u.hostname != host or _is_root(url) or url in entries or _DETAIL_ID.search(u.path):
+        if u.hostname != host or _is_root(url) or _DETAIL_ID.search(u.path):
             continue
-        words = set(_TOKEN.findall(u.path.lower())) | set(_TOKEN.findall((a.text_content() or "").lower()))
-        hit = {t for t in want if t in words}
+        path = unquote(u.path).lower()
+        words = set(_TOKEN.findall(path)) | set(_TOKEN.findall((a.text_content() or "").lower()))
+        hit = {t for t in want if _named(t, words)}
         if not hit:
             continue
         depth = len([p for p in u.path.split("/") if p])
         prev = scored.get(url)
         if prev is None or len(hit) > prev[0]:
-            scored[url] = (len(hit), depth, hit)
-    ranked = sorted(scored.items(), key=lambda kv: (-kv[1][0], kv[1][1], len(kv[0])))
-    return [(url, hit) for url, (_n, _d, hit) in ranked]
+            scored[url] = (len(hit), url in entries, depth, hit)
+    # ties: non-entries, shallower, then page order (a site lists its main section, e.g. sales, first)
+    ranked = sorted(scored.items(), key=lambda kv: (-kv[1][0], kv[1][1], kv[1][2]))
+    return [(url, v[3]) for url, v in ranked]
 
 
 def _items_of(res: FetchResult) -> list[Any] | None:
@@ -307,6 +332,12 @@ async def _home(router: Router, req: FetchRequest, domain: str) -> FetchResult:
 
 
 _WALL = re.compile(rb"type=[\"']?password|g-recaptcha|h-captcha|cf-turnstile|data-sitekey", re.I)
+
+
+def _mostly_named(hits: int, total: int) -> bool:
+    """A search result that answers the words: at least one entry names them, and not a stray one among
+    many that don't (a 'wanted' or news page where one entry happens to use the word)."""
+    return hits >= 1 and hits * 3 >= total
 
 
 def _listing(res: FetchResult, url: str, home: FetchResult | None, min_items: int = 2) -> bool:
@@ -409,6 +440,8 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             attempts.extend(home.attempts)
         return home
 
+    submitted: set[str] = set()
+
     async def via_form(src: FetchResult, src_url: str, rich_only: bool) -> tuple[FetchResult, str | None] | None:
         """Fill the site's own form on `src` (lists, year/price fields, text box), submit, keep a listing."""
         if src.status != JobStatus.DONE or not src.raw:
@@ -418,13 +451,18 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
         if filled is None or (rich_only and not (filled.listed or filled.ranges)):
             return None
         url, post = filled.request()
+        key = f"{url} {post.fields}"
+        if key in submitted:  # this very form and fill already gave no listing in this run
+            return None
+        submitted.add(key)
         res = await router.fetch(page_req.model_copy(update={"url": url, "form": post}))
         if res.status == JobStatus.ESCALATE:
             return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
         items = _items_of(res) or []
-        if not _listing(res, url, home, 1) or not any(item_matches(i, Filters(words=filled.placed)) for i in items):
+        hits = sum(item_matches(i, Filters(words=filled.placed)) for i in items)
+        if not _listing(res, url, home, 1) or not _mostly_named(hits, len(items)):
             attempts.extend(res.attempts)
-            notes.append(f"the form on {page_url} gave no matching listing")
+            notes.append(f"the form on {page_url} gave no matching listing ({hits}/{len(items)} items name the words)")
             return None
         final = str(res.meta.get("final_url") or url)
         took = ", ".join([*(["words " + " ".join(filled.placed)] if filled.placed else []), *filled.ranges])
@@ -432,13 +470,14 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
         got = await finish(res, final, f"form on {page_url} ({took})", set(f.words))
         return got[0], reusable
 
-    # -- 1. a form that worked on this site before
+    # -- 1. a form that worked on this site before; one that only takes free text waits for step 3's links
+    saved_src: FetchResult | None = None
     if profile and profile.search_form_page:
-        src = await router.fetch(page_req.model_copy(update={"url": profile.search_form_page}))
-        if src.status == JobStatus.ESCALATE:
-            return src.model_copy(update={"attempts": attempts + list(src.attempts)}), None
-        attempts.extend(src.attempts)
-        if got := await via_form(src, profile.search_form_page, rich_only=False):
+        saved_src = await router.fetch(page_req.model_copy(update={"url": profile.search_form_page}))
+        if saved_src.status == JobStatus.ESCALATE:
+            return saved_src.model_copy(update={"attempts": attempts + list(saved_src.attempts)}), None
+        attempts.extend(saved_src.attempts)
+        if got := await via_form(saved_src, profile.search_form_page, rich_only=True):
             return got
 
     # -- 2. search page
@@ -466,19 +505,9 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
     h = await get_home()
     if h.status == JobStatus.ESCALATE:
         return h.model_copy(update={"attempts": list(attempts)}), None
-    if h.status == JobStatus.DONE and h.raw and not (profile and profile.search_form_page):
-        if got := await via_form(h, f"https://{domain}/", rich_only=True):
-            return got
-        # the site's own search page (its "search" link): read its form
-        for link in search_page_links(h.raw, str(h.meta.get("final_url") or f"https://{domain}/")):
-            src = await router.fetch(page_req.model_copy(update={"url": link}))
-            if src.status == JobStatus.ESCALATE:
-                return src.model_copy(update={"attempts": attempts + list(src.attempts)}), None
-            attempts.extend(src.attempts)
-            if got := await via_form(src, link, rich_only=False):
-                if got[0].status in (JobStatus.DONE, JobStatus.NO_DATA):
-                    await _save(router, domain, search_form_page=link)
-                return got
+    fresh = h.status == JobStatus.DONE and h.raw and not (profile and profile.search_form_page)
+    if fresh and (got := await via_form(h, f"https://{domain}/", rich_only=True)):
+        return got
     if h.status == JobStatus.DONE and h.raw:
         page, base = h, str(h.meta.get("final_url") or f"https://{domain}/")
         remaining = set(_tokens(words))
@@ -504,7 +533,11 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             def named(r: FetchResult) -> int:
                 return sum(item_matches(i, Filters(words=f.words)) for i in _items_of(r) or [])
 
-            deeper = used.rstrip("/") + "/" + "/".join(quote_plus(w) for w in sorted(remaining, key=words.lower().find))
+            deeper = (
+                used.rstrip("/")
+                + "/"
+                + "/".join(quote_plus(translit(w)) for w in sorted(remaining, key=words.lower().find))
+            )
             res = await router.fetch(page_req.model_copy(update={"url": deeper}))
             if res.status == JobStatus.ESCALATE:
                 return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
@@ -514,10 +547,31 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             else:
                 attempts.extend(res.attempts)
         if used is not None:
+            if saved_src is not None:  # the site's own category pages answer: a free-text side form isn't needed
+                await _save(router, domain, search_form_page=None)
             return await finish(page, used, f"browsed {used}", remaining)
 
+        # the site's own search page (its "search" link): read its form. After browsing: a category page
+        # that names the words is stronger evidence than a keyword box on a side page ("wanted" ads etc.)
+        if saved_src is not None and profile and profile.search_form_page:
+            if got := await via_form(saved_src, profile.search_form_page, rich_only=False):
+                return got
+            # no listing that answers the words: the next search looks for the site's form afresh
+            await _save(router, domain, search_form_page=None)
+        else:
+            for link in search_page_links(h.raw, str(h.meta.get("final_url") or f"https://{domain}/")):
+                src = await router.fetch(page_req.model_copy(update={"url": link}))
+                if src.status == JobStatus.ESCALATE:
+                    return src.model_copy(update={"attempts": attempts + list(src.attempts)}), None
+                attempts.extend(src.attempts)
+                if got := await via_form(src, link, rich_only=False):
+                    if got[0].status in (JobStatus.DONE, JobStatus.NO_DATA):
+                        await _save(router, domain, search_form_page=link)
+                    return got
+
         # -- 4. listing paths built like the site's own
-        for url in guess_paths(h.raw, base, _tokens(words)):
+        slugs = [translit(w) for w in _tokens(words)]
+        for url in guess_paths(h.raw, base, slugs):
             res = await router.fetch(page_req.model_copy(update={"url": url}))
             if res.status == JobStatus.ESCALATE:
                 return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
@@ -525,7 +579,7 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             items = _items_of(res) or []
             if _listing(res, url, home, 1) and any(item_matches(i, Filters(words=f.words)) for i in items):
                 attempts[-len(res.attempts) :] = []  # finish() adds them back
-                tpl = url[: -len("/".join(quote_plus(w) for w in _tokens(words)))] + "{query_path}"
+                tpl = url[: -len("/".join(quote_plus(w) for w in slugs))] + "{query_path}"
                 await _save(router, domain, search_url=tpl, search_url_unusable=False)
                 return await finish(res, url, f"listing {url}", set(f.words))
         notes.append(f"no link on https://{domain}/ names {' '.join(_tokens(words))}")
