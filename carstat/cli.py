@@ -280,6 +280,176 @@ def apikey_revoke(key_id: int) -> None:
     sys.exit(0 if ok else 1)
 
 
+# ---- review: held jobs (needs_review) -----------------------------------------------------------------
+
+
+@main.group()
+def review() -> None:
+    """Jobs held by a check or a new site route: nothing was stored until you approve."""
+
+
+@review.command("list")
+@click.option("--limit", default=20, show_default=True)
+def review_list(limit: int) -> None:
+    from sqlalchemy import select
+
+    from carstat.storage.models import Job
+
+    async def q(ss: Any) -> list[dict[str, Any]]:
+        async with ss() as s:
+            rows = await s.scalars(
+                select(Job).where(Job.status == "needs_review").order_by(Job.created_at.desc()).limit(limit)
+            )
+            return [
+                {
+                    "id": str(j.id),
+                    "site": (j.request or {}).get("site") or j.domain,
+                    "query": (j.request or {}).get("query"),
+                    "reasons": ((j.stats or {}).get("review") or {}).get("reasons"),
+                    "items": ((j.stats or {}).get("review") or {}).get("items"),
+                    "sample": ((j.stats or {}).get("review") or {}).get("sample"),
+                }
+                for j in rows.all()
+            ]
+
+    click.echo(json.dumps(_sessions_run(q), indent=2, ensure_ascii=False, default=str))
+
+
+@review.command("approve")
+@click.argument("job_id")
+@click.option(
+    "--skip-check", "skip", multiple=True, type=click.Choice(["count", "match"]), help="Turn off for the site."
+)
+def review_approve(job_id: str, skip: tuple[str, ...]) -> None:
+    """Store the held job's records and lock its route on the site."""
+    from carstat.service import approve_job
+    from carstat.storage.profiles import PgProfileStore
+
+    out = _sessions_run(lambda ss: approve_job(job_id, PgProfileStore(ss), ss, skip_checks=list(skip)))
+    click.echo(json.dumps(out, indent=2))
+
+
+@review.command("reject")
+@click.argument("job_id")
+def review_reject(job_id: str) -> None:
+    """Store nothing and make the site forget the route the job used."""
+    from carstat.service import reject_job
+    from carstat.storage.profiles import PgProfileStore
+
+    click.echo(json.dumps(_sessions_run(lambda ss: reject_job(job_id, PgProfileStore(ss), ss)), indent=2))
+
+
+# ---- golden queries ---------------------------------------------------------------------------------
+
+
+def _golden_file(path: Path | None) -> Path:
+    s = get_settings()
+    return path or s.golden_file or s.home / "golden.json"
+
+
+@main.group()
+def golden() -> None:
+    """Saved test queries per site, run nightly to catch a site change before it brings wrong data."""
+
+
+@golden.command("add")
+@click.argument("site")
+@click.argument("query")
+@click.option("--name", help="Case name (default: site + query).")
+@click.option("--pages", "max_pages", type=int, default=1, show_default=True, help="Pages to read; 0 = all.")
+@click.option("--min-items", type=int, help="Default: half of what this run finds.")
+@click.option("--max-items", type=int)
+@click.option("--file", "path", type=click.Path(path_type=Path), help="Default: <CARSTAT_HOME>/golden.json.")
+@click.option("--no-db", is_flag=True, help="JSON route memory instead of Postgres.")
+def golden_add(
+    site: str,
+    query: str,
+    name: str | None,
+    max_pages: int,
+    min_items: int | None,
+    max_items: int | None,
+    path: Path | None,
+    no_db: bool,
+) -> None:
+    """Run SITE + QUERY once; if it passes every check, save it as a golden case (route + expected count)."""
+    from carstat.quality import golden as g
+
+    fields: dict[str, Any] = {"name": name or f"{site} {query}", "site": site, "query": query, "max_pages": max_pages}
+    if min_items is not None:
+        fields["min_items"] = min_items
+    if max_items is not None:
+        fields["max_items"] = max_items
+    case = g.GoldenCase(**fields)
+
+    async def go() -> Any:
+        async with build_app(use_db=not no_db) as app:
+            from carstat.discovery import site_search
+
+            return (await site_search.fetch(app.router, g.request(case)))[0]
+
+    try:
+        case = g.record(case, asyncio.run(go()))
+    except ValueError as e:
+        raise click.ClickException(str(e)) from None
+    file = _golden_file(path)
+    cases = [c for c in g.load(file) if c.name != case.name] + [case]
+    g.save(file, cases)
+    click.echo(json.dumps(case.model_dump(mode="json", exclude_none=True), indent=2, ensure_ascii=False))
+
+
+@golden.command("list")
+@click.option("--file", "path", type=click.Path(path_type=Path))
+def golden_list(path: Path | None) -> None:
+    from carstat.quality import golden as g
+
+    cases = g.load(_golden_file(path))
+    click.echo(json.dumps([c.model_dump(mode="json", exclude_none=True) for c in cases], indent=2, ensure_ascii=False))
+
+
+@golden.command("run")
+@click.argument("names", nargs=-1)
+@click.option("--file", "path", type=click.Path(path_type=Path))
+@click.option("--no-db", is_flag=True, help="JSON route memory instead of Postgres.")
+@click.option("--alert", is_flag=True, help="Send failures to the alert webhook / email (CARSTAT_ALERT_*).")
+def golden_run(names: tuple[str, ...], path: Path | None, no_db: bool, alert: bool) -> None:
+    """Run every golden case (or NAMES). Exit 1 if any fails."""
+    from carstat.quality import golden as g
+
+    cases = [c for c in g.load(_golden_file(path)) if not names or c.name in names]
+    if not cases:
+        raise click.ClickException(f"no golden cases in {_golden_file(path)}: add one with `carstat golden add`")
+
+    async def go() -> list[dict[str, Any]]:
+        async with build_app(use_db=not no_db) as app:
+            out = [await g.run_case(app.router, c) for c in cases]
+        if alert and (bad := [r for r in out if not r["ok"]]):
+            await _golden_alert(bad)
+        return out
+
+    results = asyncio.run(go())
+    click.echo(json.dumps(results, indent=2, ensure_ascii=False))
+    sys.exit(0 if all(r["ok"] for r in results) else 1)
+
+
+async def _golden_alert(bad: list[dict[str, Any]]) -> None:
+    from redis.asyncio import Redis
+
+    from carstat.ops.alerts import Alerter
+
+    s = get_settings()
+    redis = Redis.from_url(s.redis_url)
+    try:
+        alerter = Alerter(s, redis)
+        for r in bad:
+            await alerter.send(
+                "golden", r["name"], f"Carstat: golden query failed: {r['name']}", "\n".join(r["problems"])
+            )
+    except Exception as e:  # the report on stdout still says what failed
+        click.echo(f"alert not sent: {e}", err=True)
+    finally:
+        await redis.aclose()
+
+
 def _trim(x: Any, n: int = 5) -> Any:
     if isinstance(x, list):
         return [_trim(i, n) for i in x[:n]] + ([f"... {len(x) - n} more"] if len(x) > n else [])

@@ -23,6 +23,10 @@ dependencies = [
     "croniter>=8.0.0",
 ]
 
+[project.optional-dependencies]
+# AI second opinion on a new site route (CARSTAT_LLM_JUDGE=true); local Ollama by default
+judge = ["scrapegraphai>=2.3"]
+
 [project.scripts]
 carstat = "carstat.cli:main"
 

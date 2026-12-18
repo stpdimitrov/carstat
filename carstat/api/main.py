@@ -19,6 +19,7 @@ from sqlalchemy import Select, select, text
 from carstat import __version__
 from carstat.api.auth import Auth
 from carstat.api.schemas import (
+    ApproveIn,
     JobIn,
     JobOut,
     JobRef,
@@ -36,7 +37,7 @@ from carstat.core.models import FetchRequest, Route, utcnow
 from carstat.core.router.profiles import SiteProfile
 from carstat.normalize import schema_names
 from carstat.ops import scheduler
-from carstat.service import submit_job
+from carstat.service import approve_job, reject_job, submit_job
 from carstat.storage.models import Job, JobRecord, Record, RecordHistory, Schedule, Site
 from carstat.storage.profiles import PgProfileStore
 
@@ -329,6 +330,31 @@ async def get_record(record_id: int, st: ApiState = Depends(state)) -> RecordOut
 # ---- sites -------------------------------------------------------------------------------------------
 
 
+@v1.post("/jobs/{job_id}/approve", tags=["jobs"])
+async def approve(job_id: uuid.UUID, body: ApproveIn | None = None, st: ApiState = Depends(state)) -> dict[str, Any]:
+    """A held job (needs_review) is right: store its records and lock its route on the site.
+    `skip_checks: ["count"]` turns a check off for the site (e.g. when its shown count is unreliable)."""
+    try:
+        return await approve_job(
+            job_id, PgProfileStore(st.sessions), st.sessions, skip_checks=body.skip_checks if body else None
+        )
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from None
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from None
+
+
+@v1.post("/jobs/{job_id}/reject", tags=["jobs"])
+async def reject(job_id: uuid.UUID, st: ApiState = Depends(state)) -> dict[str, Any]:
+    """A held job (needs_review) is wrong: nothing is stored and the site forgets the route it used."""
+    try:
+        return await reject_job(job_id, PgProfileStore(st.sessions), st.sessions)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from None
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from None
+
+
 @v1.get("/sites", response_model=list[SiteOut], tags=["sites"])
 async def list_sites(st: ApiState = Depends(state), limit: int = Query(100, ge=1, le=1000)) -> list[SiteOut]:
     async with st.sessions() as s:
@@ -357,9 +383,11 @@ async def patch_site(domain: str, body: SitePatch, st: ApiState = Depends(state)
         p.winning_route = Route[wr.upper()] if wr else None
         p.last_probe_at = None if wr is None else p.last_probe_at
     for k, v in upd.items():
-        setattr(p, k, v)
+        setattr(p, k, [] if v is None and k in ("skip_checks", "confirmed_routes") else v)
     if "search_url" in upd:
-        p.search_url_unusable = False  # a person set it: use it
+        p.search_url_unusable = False  # a person set it: use it, and its results need no first-run approval
+        if p.search_url and (key := f"search_url:{p.search_url}") not in p.confirmed_routes:
+            p.confirmed_routes.append(key)
     await store.put(p)
     return SiteOut(domain=domain, profile=p.model_dump(mode="json"))
 

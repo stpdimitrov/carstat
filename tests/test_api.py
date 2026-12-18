@@ -212,3 +212,37 @@ async def test_site_query_drops_filler_words(api):
     r = await api.post("/v1/jobs", json={"site": "shop.example", "query": "search for blue lamp"})
     job = (await api.get(f"/v1/jobs/{r.json()['id']}")).json()
     assert job["request"]["query"] == "blue lamp"
+
+
+async def test_review_approve_and_reject_endpoints(api, sessions):
+    from tests.test_quality import HOME, ListSite, NoCatalog, listing
+
+    pages = {
+        "https://shop.example/": HOME,
+        "https://shop.example/search/?q=acme": listing([f"Acme {i}" for i in range(3)]),
+    }
+    r = Router([NoCatalog(), ListSite(pages)], PgProfileStore(sessions))
+    held = await run_job(FetchRequest(site="shop.example", query="acme"), r, sessions)
+    held2 = await run_job(FetchRequest(site="shop.example", query="acme"), r, sessions)
+    listed = (await api.get("/v1/jobs?status=needs_review")).json()
+    assert {j["id"] for j in listed} == {held.job_id, held2.job_id}
+    bad = await api.post(f"/v1/jobs/{held.job_id}/approve", json={"skip_checks": ["nope"]})
+    assert bad.status_code == 409
+    ok = await api.post(f"/v1/jobs/{held.job_id}/approve", json={"skip_checks": ["count"]})
+    assert ok.status_code == 200 and ok.json()["new"] == 3
+    assert (await api.post(f"/v1/jobs/{held.job_id}/approve")).status_code == 409  # not held any more
+    site = (await api.get("/v1/sites/shop.example")).json()["profile"]
+    assert site["confirmed_routes"] == ["search_url:https://shop.example/search/?q={query}"]
+    assert site["skip_checks"] == ["count"]
+    rej = await api.post(f"/v1/jobs/{held2.job_id}/reject")
+    assert rej.status_code == 200 and rej.json()["status"] == "rejected"
+    assert (await api.get("/v1/sites/shop.example")).json()["profile"]["confirmed_routes"] == []
+    missing = await api.post("/v1/jobs/00000000-0000-0000-0000-000000000000/reject")
+    assert missing.status_code == 404
+
+
+async def test_patching_search_url_confirms_it(api):
+    r = await api.patch("/v1/sites/shop.example", json={"search_url": "https://shop.example/s?q={query}"})
+    assert r.json()["profile"]["confirmed_routes"] == ["search_url:https://shop.example/s?q={query}"]
+    r = await api.patch("/v1/sites/shop.example", json={"skip_checks": ["bogus"]})
+    assert r.status_code == 422

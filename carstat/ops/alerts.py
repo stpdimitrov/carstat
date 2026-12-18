@@ -30,10 +30,23 @@ class Alerter:
 
     async def check_job(self, job: dict[str, Any], profile: SiteProfile | None) -> list[str]:
         """Called once per finished job. Returns the alert kinds sent."""
-        if not self.enabled or job.get("status") in (None, "done", "no_data", "not_found"):
+        if not self.enabled or job.get("status") in (None, "done", "no_data", "not_found", "rejected"):
             return []
         site = job.get("domain") or job.get("site") or "unknown"
         sent = []
+        if job["status"] == "needs_review":
+            reasons = ((job.get("stats") or {}).get("review") or {}).get("reasons") or []
+            if await self.send(
+                "needs_review",
+                site,
+                f"Carstat: {site} needs your review",
+                f"Job {job['id']} was held, nothing was stored:\n- "
+                + "\n- ".join(reasons or ["no reason recorded"])
+                + f"\nApprove: POST /v1/jobs/{job['id']}/approve  Reject: POST /v1/jobs/{job['id']}/reject",
+                job,
+            ):
+                sent.append("needs_review")
+            return sent
         if job["status"] == "needs_human":
             reason = _last_detail(job.get("attempts") or [])
             if await self.send(

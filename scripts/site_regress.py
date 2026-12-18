@@ -10,6 +10,7 @@ go to a fresh CARSTAT_HOME unless --keep-profiles. Verdicts:
   ok       done, items found, every item names the words and is in the asked range
   partial  done, but some items miss the words or range (wrong data is a bug)
   no_data  the site answered but nothing matched
+  held     a check failed (wrong page, count mismatch): held for a person, nothing would be stored
   blocked  needs_human / not_found / error: captcha, sign-in, bot wall (never wrong data)
 The cases are cars because that is the first use; the code under test knows nothing about cars.
 """
@@ -53,6 +54,9 @@ def judge(res: Any, query: str) -> dict[str, Any]:
         row["matching"] = f"{len(good)}/{len(items)}"
         row["verdict"] = "ok" if len(good) == len(items) else "partial"
         row["sample"] = [str(i.get("title"))[:70] for i in items[:3] if isinstance(i, dict)]
+    elif status == "needs_review":
+        row["verdict"] = "held"
+        row["held_because"] = (res.meta.get("review") or {}).get("reasons")
     elif status in ("done", "no_data"):
         row["verdict"] = "no_data"
     else:

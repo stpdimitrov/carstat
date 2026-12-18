@@ -222,7 +222,14 @@ async def paginate(
         if not total:
             return first
         return first.model_copy(
-            update={"meta": {**first.meta, "total_pages": total, "pagination": f"{found}scraped 1 page (max_pages=1)"}}
+            update={
+                "meta": {
+                    **first.meta,
+                    "total_pages": total,
+                    "pages_complete": total <= 1,
+                    "pagination": f"{found}scraped 1 page (max_pages=1)",
+                }
+            }
         )
     merged = list(items)
     keys = {_key(i) for i in merged}
@@ -231,6 +238,7 @@ async def paginate(
     seen = {url, str(first.meta.get("final_url") or url)}
     page, base = first, str(first.meta.get("final_url") or url)
     stop = "no next page"
+    complete = True  # every page of the listing was read (False: a limit or a failed page stopped it)
     page_req = req.model_copy(update={"query": None, "max_pages": 1})
     synth = False
     kinds = {_shape(i) for i in items}
@@ -245,6 +253,7 @@ async def paginate(
             synth = nxt is not None
         if not nxt:
             stop = "reached the last page" if total and len(pages) >= total else "no next page"
+            complete = not (total and not floor and len(pages) < total)
             break
         seen.add(nxt)
         res = await router.fetch(page_req.model_copy(update={"url": nxt}))
@@ -254,6 +263,7 @@ async def paginate(
         if res.status != JobStatus.DONE or not got or not res.raw:
             why = res.status.value if res.status != JobStatus.DONE else "with no entries"
             stop = f"page {len(pages) + 1} ended {why}"
+            complete = False
             break
         if final in seen - {nxt} or urlsplit(final).path in ("", "/") or res.raw == page.raw:
             stop = f"page {len(pages) + 1} repeated an earlier page"
@@ -281,16 +291,19 @@ async def paginate(
             stop = f"entries end on page {len(pages)}"
             break
     else:
-        stop = (
-            "reached the last page"
-            if auto and total and not floor and len(pages) >= total
-            else f"stopped at {max_pages} pages"
-        )
+        complete = bool(auto and total and not floor and len(pages) >= total)
+        stop = "reached the last page" if complete else f"stopped at {max_pages} pages"
     note = f"{found}{len(pages)} page(s), {len(merged)} items; {stop}"
     return first.model_copy(
         update={
             "data": {**first.data, "items": merged},
             "attempts": attempts,
-            "meta": {**first.meta, "pages": pages, "pagination": note, **({"total_pages": total} if total else {})},
+            "meta": {
+                **first.meta,
+                "pages": pages,
+                "pages_complete": complete,
+                "pagination": note,
+                **({"total_pages": total} if total else {}),
+            },
         }
     )

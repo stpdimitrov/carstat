@@ -68,8 +68,10 @@ async def maybe_finish_parent(parent_id: uuid.UUID, sessions: async_sessionmaker
         parent.stats = agg
         if "done" in statuses:
             parent.status = "done"
-        elif all(st in ("no_data", "not_found") for st in statuses):
+        elif all(st in ("no_data", "not_found", "rejected") for st in statuses):
             parent.status = "no_data"
+        elif "needs_review" in statuses:
+            parent.status = "needs_review"
         else:
             parent.status = "needs_human"
         parent.finished_at = utcnow()

@@ -128,6 +128,14 @@ async def test_needs_human_alerts_once_per_cooldown(redis, hook):
     assert "cloudflare challenge" in hook[0]["text"] and hook[0]["kind"] == "needs_human"
 
 
+async def test_needs_review_alert_lists_reasons(redis, hook):
+    a = Alerter(Settings(alert_webhook_url="https://hooks.example/alert"), redis)
+    held = {**job("needs_review"), "stats": {"review": {"reasons": ["only 0 of 5 items match acme"]}}}
+    assert await a.check_job(held, None) == ["needs_review"]
+    assert "needs your review" in hook[0]["text"] and "only 0 of 5 items match acme" in hook[0]["text"]
+    assert await a.check_job(job("rejected"), None) == []
+
+
 async def test_failure_streak_alert(redis, hook):
     a = Alerter(Settings(alert_webhook_url="https://hooks.example/alert", alert_failure_streak=3), redis)
     p = SiteProfile(domain="shop.example", failure_count=2)

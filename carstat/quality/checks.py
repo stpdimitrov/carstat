@@ -1,0 +1,184 @@
+"""The validation gate: a listing result is checked before anything from it is stored.
+
+1. match   every item must match the query (words, year range, price range). Items that don't are dropped;
+           when too few match (`CARSTAT_MIN_MATCH_RATE`), the page is the wrong page and the run is held.
+2. count   the number of items scraped must agree with the result count the site shows ("1 234 results",
+           "Намерени 57 обяви"), within `CARSTAT_COUNT_TOLERANCE`, when every page was read.
+A run that fails a check ends `needs_review`: nothing is stored, the site's learned route is not saved,
+and a person approves or rejects it (POST /v1/jobs/{id}/approve | reject).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from lxml import etree
+from lxml import html as lxml_html
+
+from carstat.core.models import FetchResult, JobStatus
+from carstat.discovery.query import Filters, item_matches
+from carstat.extract.items import decode_html
+
+CHECKS = ("match", "count")
+
+_NOUNS = (
+    r"results?|listings?|ads|adverts|offers|matches|products|"
+    r"обяви|обява|резултата|резултат|оферти|оферта|"
+    r"treffer|angebote|ergebnisse|annonces|résultats|resultados|risultati|annunci|"
+    r"ogłoszeń|ogłoszenia|wyników|inzeráty|výsledků"
+)
+_LEAD = r"(?:found|total|results?|намерени|общо|резултати|gefunden|trouvé|encontrados|trovati|znaleziono)"
+_NUM = r"(\d{1,3}(?:[\s\u00a0.,']\d{3})+|\d+)"
+_COUNT = [
+    re.compile(rf"{_NUM}\s*(?:{_NOUNS})(?![^\W\d_])", re.I | re.U),
+    re.compile(rf"{_LEAD}(?:\s+(?:\u0441\u0430|are|sind|sont))?\s*:?\s*{_NUM}(?!\d)", re.I | re.U),
+]
+_TOKEN = re.compile(r"[^\W_]+", re.U)
+
+
+@dataclass
+class Report:
+    ok: bool = True
+    reasons: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    shown_total: int | None = None
+    scraped: int = 0
+    matched: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "reasons": self.reasons,
+            "notes": self.notes,
+            "shown_total": self.shown_total,
+            "scraped": self.scraped,
+            "matched": self.matched,
+        }
+
+
+def _int(s: str) -> int | None:
+    digits = re.sub(r"\D", "", s)
+    return int(digits) if digits and len(digits) < 9 else None
+
+
+def page_text(raw: bytes | str) -> str:
+    try:
+        doc = lxml_html.fromstring(decode_html(raw))
+    except (ValueError, etree.ParserError):
+        return ""
+    for bad in doc.xpath("//script|//style|//noscript|//template"):
+        bad.drop_tree()
+    return " ".join(" ".join(doc.itertext()).split())  # text nodes apart: "6 results" + "Acme" isn't "resultsAcme"
+
+
+def shown_total(raw: bytes | str | None) -> int | None:
+    """The result count the page shows for the search, or None when it shows none."""
+    if not raw:
+        return None
+    text = page_text(raw)[:200_000]
+    for rx in _COUNT:
+        for m in rx.finditer(text):
+            n = _int(m.group(1))
+            if n is not None and not (1900 <= n <= 2100 and m.group(1) == str(n)):  # "2024 cars" is a year
+                return n
+    return None
+
+
+def _items(res: FetchResult) -> list[Any] | None:
+    data = res.data if isinstance(res.data, dict) else None
+    items = data.get("items") if data else None
+    return items if isinstance(items, list) else None
+
+
+def _path_words(url: str | None) -> set[str]:
+    """Words in a URL's path: a browsed category page (/acme/540/) already stands for them."""
+    if not url:
+        return set()
+    return {t.lower() for t in _TOKEN.findall(unquote(urlsplit(url).path))}
+
+
+def check(
+    res: FetchResult,
+    f: Filters | None,
+    *,
+    min_match_rate: float,
+    count_tolerance: float,
+    skip: set[str] | frozenset[str] = frozenset(),
+) -> tuple[FetchResult, Report]:
+    """Run the checks on a finished result. Passing: misfit items dropped. Failing: status NEEDS_REVIEW."""
+    rep = Report()
+    items = _items(res)
+    if res.status != JobStatus.DONE or items is None:
+        return res, rep
+    assert isinstance(res.data, dict)
+    scraped = res.meta.get("items_scraped")
+    rep.scraped = scraped if isinstance(scraped, int) else len(items)
+    keep = items
+
+    # 1. every item matches the query
+    if f is not None and (f.words or f.has_ranges) and "match" not in skip:
+        on_path = _path_words(res.meta.get("browsed_url"))  # only a browsed category page, never a search URL
+        from carstat.discovery.site_search import translit  # paths are built from transliterated words
+
+        left = [w for w in f.words if w not in on_path and translit(w).lower() not in on_path]
+        ranges = Filters(**{**f.model_dump(), "words": []})
+
+        def fits(i: Any) -> bool:  # a word as typed or transliterated (бмв -> bmv), then the ranges
+            text = str(i).lower()
+            return all(w in text or translit(w) in text for w in left) and item_matches(i, ranges)
+
+        keep = [i for i in items if fits(i)]
+        rep.matched = len(keep)
+        rate = len(keep) / len(items) if items else 1.0
+        if items and rate < min_match_rate:
+            rep.ok = False
+            rep.reasons.append(
+                f"only {len(keep)} of {len(items)} items match {f.describe()} "
+                f"({rate:.0%} < {min_match_rate:.0%}): probably the wrong page"
+            )
+        elif len(keep) < len(items):
+            rep.notes.append(f"dropped {len(items) - len(keep)} items that don't match {f.describe()}")
+
+    # 2. scraped count vs the count the site shows
+    if "count" not in skip:
+        rep.shown_total = shown_total(res.raw)
+        total = rep.shown_total
+        done_all = res.meta.get("pages_complete")
+        complete = bool(done_all) if done_all is not None else int(res.meta.get("total_pages") or 1) <= 1
+        if total is not None:
+            if total == 0 and items:
+                rep.ok = False
+                rep.reasons.append(f"the site says 0 results but {len(items)} items were scraped (suggestions?)")
+            elif complete:
+                pages = max(1, len(res.meta.get("pages") or [1]))
+                low = total * (1 - count_tolerance) - 2
+                high = total * (1 + count_tolerance) + 3 * pages + 2
+                if rep.scraped < low or rep.scraped > high:
+                    rep.ok = False
+                    rep.reasons.append(
+                        f"the site shows {total} results but {rep.scraped} were scraped "
+                        f"(allowed {max(0, int(low))}..{int(high)})"
+                    )
+                else:
+                    rep.notes.append(f"count ok: site shows {total}, scraped {rep.scraped}")
+
+    if not rep.ok:
+        meta = {**res.meta, "review": rep.as_dict()}
+        return res.model_copy(update={"status": JobStatus.NEEDS_REVIEW, "meta": meta}), rep
+    meta = {**res.meta, "checks": rep.as_dict()}
+    if keep is items:
+        return res.model_copy(update={"meta": meta}), rep
+    if not keep:
+        return res.model_copy(update={"status": JobStatus.NO_DATA, "data": None, "meta": meta}), rep
+    return res.model_copy(update={"data": {**res.data, "items": keep}, "meta": meta}), rep
+
+
+def hold(res: FetchResult, reason: str) -> FetchResult:
+    """Hold a result for a person (new route): status NEEDS_REVIEW with the reason added."""
+    review = dict(res.meta.get("review") or res.meta.get("checks") or Report().as_dict())
+    review["ok"] = False
+    review["reasons"] = [*review.get("reasons", []), reason]
+    return res.model_copy(update={"status": JobStatus.NEEDS_REVIEW, "meta": {**res.meta, "review": review}})

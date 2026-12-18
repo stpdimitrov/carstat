@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from carstat.core.models import FetchRequest, FetchResult, JobStatus, Route, utcnow
-from carstat.core.router import Router
+from carstat.core.router import ProfileStore, Router
 from carstat.discovery import site_search
 from carstat.normalize import normalize
 from carstat.storage import repository as repo
@@ -31,7 +31,7 @@ class JobOutcome:
         return self.result.next_route if self.result.status == JobStatus.ESCALATE else None
 
 
-TERMINAL = {"done", "no_data", "not_found", "needs_human", "error"}
+TERMINAL = {"done", "no_data", "not_found", "needs_human", "needs_review", "rejected", "error"}
 
 
 def _source(req: FetchRequest, res: FetchResult) -> str | None:
@@ -81,6 +81,7 @@ async def execute_job(
     req = req.model_copy(update={"pool_max": pool_max, "start_route": start_route or req.start_route})
     try:
         res, search_url = await site_search.fetch(router, req)
+        res = await _confirm_gate(router, req, res)
         async with sessions() as s, s.begin():
             job = await s.get(Job, jid, with_for_update=True)
             assert job is not None
@@ -100,6 +101,8 @@ async def execute_job(
                     stats[k] = res.meta[k]
             if res.meta.get("pages"):
                 stats["pages_scraped"] = len(res.meta["pages"])
+            if res.status == JobStatus.NEEDS_REVIEW:  # held: the payload is kept, nothing becomes a record
+                stats["review"] = _review(res, raw)
             if res.data is not None and res.status == JobStatus.DONE:
                 rows = normalize(
                     res.data,
@@ -117,6 +120,137 @@ async def execute_job(
             if job is not None:
                 await repo.finish_job(s, job, None, {}, error=f"{type(e).__name__}: {e}")
         raise
+
+
+def _site_of(req: FetchRequest, res: FetchResult) -> str | None:
+    if site_search.wants_site_search(req) and req.site:
+        return req.site.removeprefix("www.").strip("/")
+    return res.domain or req.domain
+
+
+async def _confirm_gate(router: Router, req: FetchRequest, res: FetchResult) -> FetchResult:
+    """A site's search route is used for real only after a person approved its first result (then it's locked:
+    a run that finds its listing another way is held again). Optional AI judge adds its opinion."""
+    from carstat.config import get_settings
+    from carstat.quality.checks import hold
+    from carstat.quality.judge import disagrees, judge
+
+    s = get_settings()
+    key = res.meta.get("route_key")
+    if res.status not in (JobStatus.DONE, JobStatus.NEEDS_REVIEW) or not key:
+        return res
+    domain = _site_of(req, res)
+    profile = await router.profiles.get(domain) if domain else None
+    confirmed = profile is not None and key in profile.confirmed_routes
+    if res.status == JobStatus.DONE and (confirmed or not s.require_site_confirmation):
+        return res
+    verdict = await judge(res.raw, req.query or "", s) if not confirmed else None
+    if verdict is not None:
+        res = res.model_copy(update={"meta": {**res.meta, "judge": verdict}})
+        if why := disagrees(verdict):
+            res = hold(res, why)
+    if res.status == JobStatus.DONE:
+        res = hold(res, f"new route on {domain} ({key}): approve its first result once to lock it")
+    return res
+
+
+def _sample(items: list[Any], n: int = 5) -> list[Any]:
+    keys = ("title", "price", "url")
+    return [{k: i.get(k) for k in keys if i.get(k)} if isinstance(i, dict) else i for i in items[:n]]
+
+
+def _review(res: FetchResult, raw: RawResponse | None) -> dict[str, Any]:
+    items = res.data.get("items") if isinstance(res.data, dict) else None
+    review = dict(res.meta.get("review") or {})
+    return {
+        **review,
+        "route_key": res.meta.get("route_key"),
+        "learned_route": res.meta.get("learned_route"),
+        "judge": res.meta.get("judge"),
+        "raw_response_id": raw.id if raw else None,
+        "items": len(items) if isinstance(items, list) else None,
+        "sample": _sample(items) if isinstance(items, list) else None,
+        "how": "POST /v1/jobs/{id}/approve stores it and locks the route; POST /v1/jobs/{id}/reject forgets it",
+    }
+
+
+async def approve_job(
+    job_id: uuid.UUID | str,
+    profiles: ProfileStore,
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    skip_checks: list[str] | None = None,
+) -> dict[str, Any]:
+    """A person approved a held job: store its records, lock its route on the site, optionally turn checks off."""
+    from carstat.quality.checks import CHECKS
+
+    bad = set(skip_checks or []) - set(CHECKS)
+    if bad:
+        raise ValueError(f"unknown checks {sorted(bad)}; known: {list(CHECKS)}")
+    jid = uuid.UUID(str(job_id))
+    async with sessions() as s, s.begin():
+        job = await s.get(Job, jid, with_for_update=True)
+        if job is None:
+            raise LookupError(f"job {jid} not found")
+        if job.status != "needs_review":
+            raise ValueError(f"job {jid} is {job.status}, not needs_review")
+        review = dict((job.stats or {}).get("review") or {})
+        raw = await s.get(RawResponse, review["raw_response_id"]) if review.get("raw_response_id") else None
+        stats: dict[str, Any] = {}
+        if raw is not None and raw.data is not None:
+            data = raw.data["value"] if set(raw.data) == {"value"} else raw.data
+            rows = normalize(data, source=raw.source or raw.domain, source_url=raw.url, schema_hint=job.schema_name)
+            stats = {**await repo.upsert_records(s, rows, job, raw), "schema": rows[0].schema if rows else None}
+        job.status = "done"
+        job.stats = {**(job.stats or {}), **stats, "review": {**review, "approved_at": utcnow().isoformat()}}
+        domain = _site_of(request_of(job), FetchResult(status=JobStatus.DONE, attempts=[], domain=job.domain))
+    if domain:
+        await _update_profile(profiles, domain, review, approve=True, skip_checks=skip_checks or [])
+    return {"job_id": str(jid), "status": "done", "domain": domain, **stats}
+
+
+async def reject_job(
+    job_id: uuid.UUID | str, profiles: ProfileStore, sessions: async_sessionmaker[AsyncSession]
+) -> dict[str, Any]:
+    """A person rejected a held job: nothing is stored, and the route it used is forgotten for the site."""
+    jid = uuid.UUID(str(job_id))
+    async with sessions() as s, s.begin():
+        job = await s.get(Job, jid, with_for_update=True)
+        if job is None:
+            raise LookupError(f"job {jid} not found")
+        if job.status != "needs_review":
+            raise ValueError(f"job {jid} is {job.status}, not needs_review")
+        review = dict((job.stats or {}).get("review") or {})
+        job.status = "rejected"
+        job.stats = {**(job.stats or {}), "review": {**review, "rejected_at": utcnow().isoformat()}}
+        domain = _site_of(request_of(job), FetchResult(status=JobStatus.DONE, attempts=[], domain=job.domain))
+    if domain:
+        await _update_profile(profiles, domain, review, approve=False)
+    return {"job_id": str(jid), "status": "rejected", "domain": domain}
+
+
+async def _update_profile(
+    profiles: ProfileStore, domain: str, review: dict[str, Any], *, approve: bool, skip_checks: list[str] | None = None
+) -> None:
+    from carstat.core.router.profiles import SiteProfile
+
+    p = await profiles.get(domain) or SiteProfile(domain=domain)
+    key = review.get("route_key")
+    if approve:
+        for k, v in (review.get("learned_route") or {}).items():
+            setattr(p, k, v)
+        if key and key not in p.confirmed_routes:
+            p.confirmed_routes.append(key)
+        p.skip_checks = sorted(set(p.skip_checks) | set(skip_checks or []))
+    else:
+        p.confirmed_routes = [k for k in p.confirmed_routes if k != key]
+        if key and key.startswith("search_url:"):  # don't find the same search page again: browse instead
+            p.search_url_unusable = True
+            p.search_url = None if p.search_url == key.removeprefix("search_url:") else p.search_url
+        if key and key.startswith("form:") and p.search_form_page == key.removeprefix("form:"):
+            p.search_form_page = None
+    await profiles.put(p)
+    log.info("site route %s", "approved" if approve else "rejected", extra={"site": domain, "route_key": key})
 
 
 async def run_job(req: FetchRequest, router: Router, sessions: async_sessionmaker[AsyncSession]) -> JobOutcome:

@@ -132,6 +132,7 @@ class JobStatus(StrEnum):
     NO_DATA = "no_data"  # every applicable route ran fine but returned nothing
     NEEDS_HUMAN = "needs_human"  # blocked or failed everywhere: hand off to a person
     NOT_FOUND = "not_found"  # the site answered 404/410 for this URL: the page doesn't exist
+    NEEDS_REVIEW = "needs_review"  # a check failed or the site's route is new: held, nothing stored
     ESCALATE = "escalate"  # stopped at max_route; continue from next_route on a heavier pool
 
 
