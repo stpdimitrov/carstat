@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 
 from carstat.core.models import AdapterResult, FetchRequest, JobStatus, Outcome, Route
 from carstat.core.router import Router, SiteProfile
-from carstat.service import renormalize_raw, run_job
+from carstat.service import approve_job, renormalize_raw, run_job
 from carstat.storage.models import Job, RawResponse, Record, RecordHistory, Site
 from carstat.storage.profiles import PgProfileStore
 from carstat.storage.repository import read_body
@@ -61,9 +61,14 @@ async def test_job_pipeline_stores_raw_records_and_history(sessions):
     req = FetchRequest(query="BMW 550 lots", site="iaai.com")
     r = router_with(sessions, iaai(), iaai(), iaai(price="$79,500 USD"))
 
-    out1 = await run_job(req, r, sessions)
-    assert out1.result.status == JobStatus.DONE
-    assert out1.stats == {"new": 1, "updated": 0, "unchanged": 0, "invalid": 0, "schema": "vehicle"}
+    out1 = await run_job(req, r, sessions)  # a new route on the site: held until a person approves it once
+    assert out1.result.status == JobStatus.NEEDS_REVIEW
+    assert out1.stats["review"]["route_key"] == "api:iaai:searchVehicles"
+    async with sessions() as s:
+        assert await s.scalar(select(func.count()).select_from(Record)) == 0
+    approved = await approve_job(out1.job_id, r.profiles, sessions)
+    assert {k: approved[k] for k in ("new", "schema")} == {"new": 1, "schema": "vehicle"}
+    assert "api:iaai:searchVehicles" in (await r.profiles.get("iaai.com")).confirmed_routes
 
     out2 = await run_job(req, r, sessions)  # same data -> unchanged, raw body deduped
     assert out2.stats["unchanged"] == 1

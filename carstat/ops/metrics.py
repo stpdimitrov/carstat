@@ -29,7 +29,7 @@ _SITES = """
 SELECT domain, count(*) FILTER (WHERE status = 'done') AS ok, count(*) AS n
 FROM jobs
 WHERE created_at > now() - interval '24 hours' AND domain IS NOT NULL
-  AND status IN ('done', 'no_data', 'needs_human', 'error')
+  AND status IN ('done', 'no_data', 'needs_human', 'needs_review', 'error')
 GROUP BY 1 ORDER BY n DESC LIMIT 100
 """
 _LATENCY = """

@@ -23,4 +23,7 @@ def site_mapping(source: str, schema: str) -> Callable[[SiteMapping], SiteMappin
 def get_mapping(source: str | None) -> tuple[str, SiteMapping] | None:
     if not source:
         return None
+    from carstat.normalize.registry import _load
+
+    _load()  # plugins register their mappings on import: load them before the first lookup
     return _MAPPINGS.get(source) or _MAPPINGS.get(source.removeprefix("www."))

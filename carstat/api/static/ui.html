@@ -23,7 +23,8 @@
   th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-weight:500; font-size:12px; }
   tr.click { cursor:pointer; } tr.click:hover { background:var(--line); }
-  .s-done { color:var(--ok); } .s-no_data, .s-queued, .s-running { color:var(--warn); } .s-needs_human, .s-error { color:var(--bad); }
+  .s-done { color:var(--ok); } .s-no_data, .s-queued, .s-running { color:var(--warn); } .s-needs_human, .s-error { color:var(--bad); } .s-needs_review { color:var(--warn); font-weight:600; }
+  .review { border:1px solid var(--warn); padding:.5em 1em; margin:.5em 0; }
   pre { background:var(--line); padding:10px; border-radius:6px; overflow:auto; max-height:420px; font-size:12px; }
   .muted { color:var(--muted); } .err { color:var(--bad); margin:8px 0; }
   code { font-size:12px; }
@@ -98,8 +99,17 @@ const views = {
           `<tr class="click" data-id="${esc(j.id)}"><td><code>${esc(j.id.slice(0, 8))}</code></td><td>${status(j.status)}</td><td>${esc(j.domain || j.site || "")}</td><td>${esc(j.route || "")}</td></tr>`).join("")}</table>`;
         el.querySelectorAll("tr.click").forEach((tr) => tr.onclick = async () => {
           const d = await api(`/v1/jobs/${tr.dataset.id}?records=20`);
-          $("#detail").innerHTML = `<h3>Job ${esc(d.id)} <button class="b" id="closed">Close</button></h3><pre>${esc(JSON.stringify(d, null, 2))}</pre>`;
+          const rv = d.status === "needs_review" ? (d.stats.review || {}) : null;
+          const review = rv ? `<div class="review"><b>Held, nothing stored.</b><ul>${(rv.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+            ${rv.sample ? `<p class="muted">${esc(rv.items)} items, first ones:</p><ul>${rv.sample.map((i) => `<li>${esc(i.title || JSON.stringify(i))} ${esc(i.price || "")}</li>`).join("")}</ul>` : ""}
+            <button class="b" id="approve">Approve: store and lock route</button> <label><input type="checkbox" id="nocount"> turn the count check off for this site</label>
+            <button class="b" id="reject">Reject: forget this route</button></div>` : "";
+          $("#detail").innerHTML = `<h3>Job ${esc(d.id)} <button class="b" id="closed">Close</button></h3>${review}<pre>${esc(JSON.stringify(d, null, 2))}</pre>`;
           $("#closed").onclick = () => { $("#detail").innerHTML = ""; };
+          if (rv) {
+            $("#approve").onclick = async () => { try { await api(`/v1/jobs/${d.id}/approve`, { method: "POST", body: JSON.stringify({ skip_checks: $("#nocount").checked ? ["count"] : [] }) }); $("#detail").innerHTML = ""; list(); } catch (e) { $("#detail").innerHTML = fail(e); } };
+            $("#reject").onclick = async () => { try { await api(`/v1/jobs/${d.id}/reject`, { method: "POST" }); $("#detail").innerHTML = ""; list(); } catch (e) { $("#detail").innerHTML = fail(e); } };
+          }
         });
       } catch (e) { $("#list").innerHTML = fail(e); }
     };

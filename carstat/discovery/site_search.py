@@ -291,6 +291,7 @@ def apply_filters(res: FetchResult, f: Filters, words: set[str] | None = None) -
     if items is None or (not words and not f.has_ranges):
         return res, ""
     assert isinstance(res.data, dict)
+    res = res.model_copy(update={"meta": {**res.meta, "items_scraped": len(items)}})
     note = ""
     keep = items
     if words:
@@ -389,6 +390,40 @@ def guess_paths(page: str | bytes, base_url: str, words: list[str], limit: int =
 
 
 async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | None]:
+    """Run a request (site+query search, or a url) and check the result before it can be stored.
+
+    The validation gate (carstat.quality.checks) runs on every listing: items that don't match the query are
+    dropped, and a page where too few match, or whose count disagrees with the count the site shows, ends
+    NEEDS_REVIEW. A search route learned on the way (search page, form page, listing path) is saved on the
+    site profile only when the result passed the checks.
+    """
+    from carstat.config import get_settings
+    from carstat.quality.checks import check
+
+    learned: dict[str, Any] = {}
+    res, url = await _search(router, req, learned)
+    if res.status != JobStatus.DONE or not (wants_site_search(req) or req.filters is not None):
+        return res, url  # a plain URL without filters is what the caller asked for: nothing to check it against
+    domain = req.site.removeprefix("www.").strip("/") if wants_site_search(req) and req.site else res.domain
+    profile = await router.profiles.get(domain) if domain else None
+    f = merge(parse(clean_query(req.query)), req.filters) if wants_site_search(req) and req.query else req.filters
+    s = get_settings()
+    res, report = check(
+        res,
+        f,
+        min_match_rate=s.min_match_rate,
+        count_tolerance=s.count_tolerance,
+        skip=set(profile.skip_checks) if profile else set(),
+    )
+    if report.ok and learned and domain:
+        await _save(router, domain, **learned)
+    elif learned:
+        log.warning("route not saved: the result failed the checks", extra={"site": domain, **learned})
+        res = res.model_copy(update={"meta": {**res.meta, "learned_route": learned}})  # saved if a person approves
+    return res, url
+
+
+async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) -> tuple[FetchResult, str | None]:
     """Run a site+query request.
 
     The query is split into words and filters (year/price ranges, see discovery.query); then:
@@ -415,7 +450,10 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
     # api-anything first; a miss here says nothing about the site's pages, so it isn't recorded
     first = await router.fetch(req.model_copy(update={"query": words, "record_failure": False}))
     if first.status in (JobStatus.DONE, JobStatus.ESCALATE):
-        return _json_total(first), None
+        aa_meta = first.meta.get("apianything")
+        aa: dict[str, Any] = aa_meta if isinstance(aa_meta, dict) else {}
+        key = f"api:{aa.get('site') or ''}:{aa.get('op') or ''}"
+        return _json_total(first.model_copy(update={"meta": {**first.meta, "route_key": key}})), None
     domain = req.site.removeprefix("www.").strip("/")
     page_req = req.model_copy(update={"query": None})  # the catalog already had its turn
     attempts = list(first.attempts)
@@ -423,11 +461,12 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
     profile = await router.profiles.get(domain)
     template = profile.search_url if profile and not profile.search_url_unusable else None
     home: FetchResult | None = None
+    route: dict[str, str] = {}  # route_key (which way the listing was found) and the browsed page, for the checks
 
     def done(res: FetchResult, url: str | None, note: str) -> tuple[FetchResult, str | None]:
         merged = attempts + list(res.attempts)
         full = "; ".join([*notes, note]) if notes else note
-        return res.model_copy(update={"attempts": merged, "meta": {**res.meta, "site_search": full}}), url
+        return res.model_copy(update={"attempts": merged, "meta": {**res.meta, "site_search": full, **route}}), url
 
     async def finish(res: FetchResult, url: str, note: str, words_left: set[str]) -> tuple[FetchResult, str | None]:
         res, how = apply_filters(await _pages(router, page_req, res, url), f, words_left)
@@ -467,6 +506,7 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
         final = str(res.meta.get("final_url") or url)
         took = ", ".join([*(["words " + " ".join(filled.placed)] if filled.placed else []), *filled.ranges])
         reusable = final if (post.method == "get" or final != url) else None  # a POST endpoint can't be re-opened
+        route["route_key"] = f"form:{src_url}"
         got = await finish(res, final, f"form on {page_url} ({took})", set(f.words))
         return got[0], reusable
 
@@ -488,17 +528,19 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
         if h.status == JobStatus.DONE and h.raw:
             template = find_search_template(h.raw, str(h.meta.get("final_url") or f"https://{domain}/"))
             if template:
-                await _save(router, domain, search_url=template)
+                learned["search_url"] = template  # saved only if the results pass the checks
     if template:
         url = apply(template, words)
         res = await router.fetch(page_req.model_copy(update={"url": url}))
         if res.status == JobStatus.ESCALATE:
             return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
         if res.status == JobStatus.DONE and not landed_on_home(res, url, home):
+            route["route_key"] = f"search_url:{template}"
             return await finish(res, url, url, set(f.words))
         attempts.extend(res.attempts)
         if res.status == JobStatus.DONE:  # bounced to the front page (e.g. a search box behind a bot check)
             notes.append(f"search page {url} returned the home page")
+            learned.pop("search_url", None)
             await _save(router, domain, search_url_unusable=True)
 
     # -- 3. the site's own links that name the words
@@ -549,6 +591,7 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
         if used is not None:
             if saved_src is not None:  # the site's own category pages answer: a free-text side form isn't needed
                 await _save(router, domain, search_form_page=None)
+            route |= {"route_key": "browse", "browsed_url": used}
             return await finish(page, used, f"browsed {used}", remaining)
 
         # the site's own search page (its "search" link): read its form. After browsing: a category page
@@ -566,7 +609,7 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
                 attempts.extend(src.attempts)
                 if got := await via_form(src, link, rich_only=False):
                     if got[0].status in (JobStatus.DONE, JobStatus.NO_DATA):
-                        await _save(router, domain, search_form_page=link)
+                        learned["search_form_page"] = link  # saved only if the results pass the checks
                     return got
 
         # -- 4. listing paths built like the site's own
@@ -580,7 +623,8 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             if _listing(res, url, home, 1) and any(item_matches(i, Filters(words=f.words)) for i in items):
                 attempts[-len(res.attempts) :] = []  # finish() adds them back
                 tpl = url[: -len("/".join(quote_plus(w) for w in slugs))] + "{query_path}"
-                await _save(router, domain, search_url=tpl, search_url_unusable=False)
+                learned.update(search_url=tpl, search_url_unusable=False)
+                route |= {"route_key": f"search_url:{tpl}", "browsed_url": url}
                 return await finish(res, url, f"listing {url}", set(f.words))
         notes.append(f"no link on https://{domain}/ names {' '.join(_tokens(words))}")
     elif h.status != JobStatus.DONE:

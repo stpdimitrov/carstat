@@ -212,6 +212,7 @@ async def _alert(st: WorkerState, job: Job) -> None:
         "route": job.route,
         "attempts": job.attempts,
         "error": job.error,
+        "stats": job.stats,
     }
     try:
         await st.alerter.check_job(info, profile)

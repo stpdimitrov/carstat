@@ -73,6 +73,17 @@ class Settings(BaseSettings):
     browser_max_sessions: int = 4  # per worker process, least recently used closes first
     max_pages_cap: int = 100  # max_pages=0 ("all"): never follow more pages than this per job
     browser_session_idle_s: int = 600
+    # Wrong-data guards (carstat/quality): checks every listing before anything is stored
+    min_match_rate: float = 0.6  # share of listed items that must match the query, else the run is held
+    count_tolerance: float = 0.15  # scraped vs the result count the site shows (all pages read)
+    require_site_confirmation: bool = True  # a site's new search route is held until a person approves it once
+    # Optional AI second opinion on a new route (ScrapeGraphAI, `uv sync --extra judge`); local Ollama by default
+    llm_judge: bool = False
+    llm_judge_model: str = "ollama/llama3.1"
+    llm_judge_base_url: str | None = "http://localhost:11434"
+    llm_judge_api_key: str | None = None
+    llm_judge_timeout_s: float = 180
+    golden_file: Path | None = None  # saved test queries; default <home>/golden.json
 
     @property
     def reprobe_after(self) -> timedelta:

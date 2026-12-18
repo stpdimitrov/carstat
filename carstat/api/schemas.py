@@ -112,6 +112,14 @@ class SiteOut(BaseModel):
     updated_at: datetime | None = None
 
 
+class ApproveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    skip_checks: list[str] = Field(
+        default_factory=list, description='checks to turn off for this site: "count", "match"'
+    )
+
+
 class SitePatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -123,7 +131,17 @@ class SitePatch(BaseModel):
     search_url: str | None = Field(
         default=None, description='site search page with "{query}", e.g. https://site.com/search?q={query}'
     )
+    skip_checks: list[str] | None = Field(default=None, description='checks turned off for this site: "count", "match"')
+    confirmed_routes: list[str] | None = Field(default=None, description="approved routes; [] = approve again")
     reset: bool = Field(default=False, description="forget everything learned about the site")
+
+    @field_validator("skip_checks")
+    @classmethod
+    def _checks(cls, v: list[str] | None) -> list[str] | None:
+        bad = set(v or []) - {"count", "match"}
+        if bad:
+            raise ValueError(f"unknown checks {sorted(bad)}: use count, match")
+        return v
 
     @field_validator("search_url")
     @classmethod

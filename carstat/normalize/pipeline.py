@@ -108,10 +108,15 @@ def detect_schema(rows: list[dict[str, Any]], hint: str | None = None) -> str:
 
 def _map_aliases(schema: type[BaseRecord], row: dict[str, Any]) -> dict[str, Any]:
     index = {alias: canon for canon, als in schema.aliases.items() for alias in als}
+    rank = {alias: n for als in schema.aliases.values() for n, alias in enumerate(als)}
     canon_fields = set(schema.model_fields) - {"attributes"}
     out: dict[str, Any] = {}
     attrs: dict[str, Any] = {}
-    for k, v in row.items():
+
+    def order(kv: tuple[str, Any]) -> int:  # the field itself, then aliases by rank: key order never matters
+        return -1 if kv[0] in canon_fields else rank.get(key_of(kv[0]), 999)
+
+    for k, v in sorted(row.items(), key=order):
         if k.startswith("@") or v is None or v == "":
             continue
         canon = k if k in canon_fields else index.get(key_of(k))

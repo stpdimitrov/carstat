@@ -58,7 +58,7 @@ uv run carstat profile books.toscrape.com
 uv run python scripts/spike.py   # phase-1 spike on 3 sites + a free-text query
 ```
 
-Exit code 0 = done, 2 = needs_human / no_data. Output is JSON: route that won, every attempt with
+Exit code 0 = done, 2 = needs_human / needs_review / no_data. Output is JSON: route that won, every attempt with
 its outcome, and extracted data (page basics, JSON-LD, named selectors).
 
 ## Run everything in Docker
@@ -174,6 +174,39 @@ answer through api-anything that carries `total` / `total_pages` fields gets the
 query's leftover words runs over all pages. It stops early on a failed page, a bounce to the front page, a
 repeated page or a page with no new items; `stats.pagination` says how far it went.
 
+## Wrong-data guards
+
+Nothing from a listing is stored until it passes these checks (`carstat/quality/`). A run that fails ends
+**`needs_review`**: the payload is kept for you, no record is written, the route it learned is not saved, and an
+alert goes out (`CARSTAT_ALERT_*`).
+
+1. **Every item matches the query.** Words, year and price range are checked per item; misfits are dropped. When
+   fewer than `CARSTAT_MIN_MATCH_RATE` (0.6) of the items match, the page is the wrong page and the run is held.
+   Words already in a browsed category path (`/acme/540/`) count as matched.
+2. **Count cross-check.** The result count the page shows ("1 234 results", "Намерени 57 обяви") must agree with
+   the items scraped, within `CARSTAT_COUNT_TOLERANCE` (0.15), when every page was read. "0 results" plus items
+   (suggestions) is held too.
+3. **You approve each new route once.** The first site+query result over a route Carstat hasn't used for that
+   site before (`search_url:<template>`, `form:<page>`, `browse`, `api:<site>:<op>`) is held. Approving stores it
+   and locks the route; a later run that finds its listing another way is held again. A `search_url` you set via
+   PATCH counts as approved. `CARSTAT_REQUIRE_SITE_CONFIRMATION=false` turns this off.
+4. **AI second opinion (optional).** `uv sync --extra judge`, `ollama pull llama3.1`, `CARSTAT_LLM_JUDGE=true`:
+   [ScrapeGraphAI](https://github.com/ScrapeGraphAI/Scrapegraph-ai) reads a new route's page (no second request)
+   and says whether it's the result list for the query; its verdict is shown with the held job and a "no" is
+   added as a reason. It never approves anything. Other models: `CARSTAT_LLM_JUDGE_MODEL=openai/gpt-4o-mini` +
+   `CARSTAT_LLM_JUDGE_API_KEY`. Bulk scraping stays on Scrapling.
+5. **Golden queries, nightly.** `carstat golden add <site> "<query>"` runs once and, if it passes, saves the
+   case with its route and expected count (`<CARSTAT_HOME>/golden.json`). `carstat golden run --alert` re-runs
+   all of them, exits 1 and alerts when one is held, returns too few items, or the route changed. Cron:
+   `0 3 * * * cd ~/carstat && uv run carstat golden run --alert`.
+
+| Review | |
+|---|---|
+| `GET /v1/jobs?status=needs_review` / `carstat review list` | held jobs with reasons and a sample of items |
+| `POST /v1/jobs/{id}/approve {"skip_checks": ["count"]}` / `carstat review approve <id>` | store the records, lock the route (optionally turn a check off for the site) |
+| `POST /v1/jobs/{id}/reject` / `carstat review reject <id>` | store nothing, forget the route |
+| UI: Jobs, click a held job | Approve / Reject buttons |
+
 ## Ops
 
 **Schedules.** `POST /v1/schedules {"name": "lamps", "cron": "0 */6 * * *", "job": {...same body as /v1/jobs}}`.
@@ -204,7 +237,7 @@ from 6.2 s (one-shot browser) to 0.5 s (warm). `CARSTAT_BROWSER_SESSIONS=false` 
 
 | table | what |
 |---|---|
-| `jobs` | every request: status (done / no_data / needs_human / error), route, every attempt, stats |
+| `jobs` | every request: status (done / no_data / needs_human / needs_review / rejected / error), route, attempts, stats |
 | `sites` | route memory per domain (winning route, needs_stealth, failures, remembered api-anything op) |
 | `raw_responses` | every payload, zlib-compressed; identical bodies stored once (`storage_key = dup:<id>`) |
 | `records` | normalized rows: `schema`, `dedupe_key` (unique per schema), `data` JSONB (GIN), `valid` + `errors`, first/last seen |
@@ -255,6 +288,7 @@ carstat/
   extract/html.py         generic extraction (title, JSON-LD, adaptive selectors)
   normalize/              schema registry, schemas, site mappings, pipeline
   storage/                SQLAlchemy models, Alembic migrations, repository, Pg profile store
+  quality/                validation gate (match, count), optional AI judge, golden queries
   service.py              one job end-to-end: route -> raw -> normalize -> records
   api/                    FastAPI app, API keys, request/response schemas
   workers/                arq tasks (light/browser pools), Redis domain limiter, webhooks
