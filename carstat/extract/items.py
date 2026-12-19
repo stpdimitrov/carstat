@@ -198,6 +198,13 @@ def _price_texts(el: Any) -> list[str]:
     ]
 
 
+_META_ONLY = re.compile(r"^[\d\s.,:/\-\u2013|]+$")  # "15.12.26", "12:40", "3 / 12": a date or counter, not a title
+
+
+def _titled(t: str | None) -> bool:
+    return bool(t) and not _META_ONLY.match(t or "")
+
+
 def _item(el: Any, base: str) -> dict[str, Any]:
     links = _links(el)
     # the entry's own link is the one it repeats (photo, title, "more details"); a seller or shop link
@@ -212,7 +219,7 @@ def _item(el: Any, base: str) -> dict[str, Any]:
     js_link = False
     for h in el.iter("h1", "h2", "h3", "h4", "h5", "h6"):
         t = _text(h)
-        if t:
+        if _titled(t):
             title = t
             a = h if h.tag == "a" else next(iter(_links(h)), None)
             if a is None:
@@ -224,11 +231,11 @@ def _item(el: Any, base: str) -> dict[str, Any]:
             break
     if title is None and links:
         own = [x for x in links if x.get("href").strip() == main] if repeated else links
-        texts = [t for t in (_text(x) for x in own) if t]
+        texts = [t for t in (_text(x) for x in own) if _titled(t)]
         if repeated and texts:
             title = texts[0]  # a "more details" link to the same place usually comes after the title
         else:
-            a = max(links, key=lambda x: len(_text(x)))
+            a = max(links, key=lambda x: (_titled(_text(x)), len(_text(x))))
             title, url = _text(a) or None, a.get("href")
         if title is None:
             title = next((i.get("alt") for x in own for i in x.iter("img") if i.get("alt")), None)
@@ -325,6 +332,11 @@ def extract_items(page_html: str | bytes, base_url: str) -> list[dict[str, Any]]
     table = _table_items(doc, base_url)
     items = table if len(table) >= len(cards) else cards  # a real table keeps its column names
     items = _same_site(items, base_url)
+    from carstat.extract.embedded import embedded_items
+
+    data = embedded_items(page_html, base_url)
+    if len(data) >= 2 * max(len(items), MIN_ITEMS - 1):  # the page shows a few, its script data holds all
+        items = data
     if len(items) < MIN_ITEMS:
         return []
     return _links_by_id(items, page_html, base_url)
