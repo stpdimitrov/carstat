@@ -14,8 +14,9 @@ import html
 import json
 import logging
 import re
+import time
 from typing import Any
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -27,7 +28,7 @@ from carstat.discovery.pagination import json_total, paginate
 from carstat.discovery.query import Filters, item_matches, merge, parse
 from carstat.discovery.utility import is_utility
 from carstat.extract.api_rows import api_rows, describe
-from carstat.extract.items import decode_html, extract_items
+from carstat.extract.items import decode_html, extract_item_groups, extract_items
 
 log = logging.getLogger("carstat.site_search")
 
@@ -43,6 +44,9 @@ _FILLER = re.compile(r"^\s*(?:please\s+)?(?:search(?:\s+for)?|find|look\s+for|lo
 
 def is_domain(site: str | None) -> bool:
     return bool(site and "." in site and " " not in site and "/" not in site.strip("/"))
+
+
+SEARCH_BUDGET_S = 300  # seconds one site search may spend fetching pages before it gives up
 
 
 def wants_site_search(req: FetchRequest) -> bool:
@@ -289,6 +293,41 @@ def _items_of(res: FetchResult) -> list[Any] | None:
     return items if isinstance(items, list) else None
 
 
+def by_content(res: FetchResult, words: list[str]) -> FetchResult:
+    """Keep the page's list that names the words most: the biggest repeated group can be the wrong one
+    (filter options, teasers), and the page's own data call may hold the results its HTML only draws."""
+    meta = dict(res.meta)
+    data_items = meta.pop("data_items", None)
+    data_call = meta.pop("data_items_call", None)
+    res = res.model_copy(update={"meta": meta})
+    items = _items_of(res)
+    if res.status != JobStatus.DONE or items is None or not words:
+        return res
+    want = Filters(words=words)
+
+    def hits(entries: list[Any]) -> int:
+        return sum(item_matches(i, want) for i in entries if isinstance(i, dict))
+
+    best, best_hits, call = items, hits(items), None
+    url = str(res.meta.get("final_url") or "")
+    others: list[tuple[list[Any], dict[str, Any] | None]] = []
+    if isinstance(data_items, list):
+        others.append((data_items, data_call if isinstance(data_call, dict) else None))
+    if res.raw and url:
+        others.extend((g, None) for g in extract_item_groups(res.raw, url))
+    for entries, from_call in others:
+        n = hits(entries)
+        if n > best_hits or (n == best_hits and n and len(entries) < len(best)):
+            best, best_hits, call = entries, n, from_call
+    if best is items:
+        return res
+    assert isinstance(res.data, dict)
+    update: dict[str, Any] = {"data": {**res.data, "items": best}}
+    if call:
+        update["meta"] = {**meta, "data_call": call}
+    return res.model_copy(update=update)
+
+
 def apply_filters(res: FetchResult, f: Filters, words: set[str] | None = None) -> tuple[FetchResult, str]:
     """Narrow listed items: words softly (kept all if no item names them), ranges strictly.
 
@@ -408,6 +447,15 @@ _WALL = re.compile(rb"type=[\"']?password|g-recaptcha|h-captcha|cf-turnstile|dat
 def named_left(res: FetchResult, words: set[str]) -> int:
     """Entries on a page that name every one of `words`."""
     return sum(item_matches(i, Filters(words=sorted(words))) for i in _items_of(res) or [])
+
+
+def _same_place(url: str) -> str:
+    """An address without its default port and closing slash (https://x:443/a/ is https://x/a)."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.port and (parts.scheme, parts.port) not in (("https", 443), ("http", 80)):
+        host += f":{parts.port}"
+    return urlunsplit((parts.scheme, host, parts.path.rstrip("/"), parts.query, ""))
 
 
 def _mostly_named(hits: int, total: int) -> bool:
@@ -561,6 +609,17 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         res, how = apply_filters(await _pages(router, page_req, res, url), f, words_left)
         return done(res, url, note + how)
 
+    started = time.monotonic()
+
+    async def fetch_page(r: FetchRequest) -> FetchResult:
+        if time.monotonic() - started > SEARCH_BUDGET_S:
+            # a slow site (pages timing out, server errors) ends the search instead of the caller's clock
+            over = f"the search ran over its {SEARCH_BUDGET_S} s budget"
+            if over not in notes:
+                notes.append(over)
+            return FetchResult(status=JobStatus.NO_DATA, attempts=[], meta={"final_url": r.url})
+        return by_content(await router.fetch(r), list(f.words))
+
     typed: set[str] = set()
 
     async def via_box(page_url: str) -> tuple[FetchResult, str | None] | None:
@@ -569,7 +628,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         if page_url in typed or req.max_route < Route.BROWSER or Route.BROWSER not in router.adapters:
             return None
         typed.add(page_url)
-        res = await router.fetch(
+        res = await fetch_page(
             page_req.model_copy(update={"url": page_url, "type_query": words, "start_route": Route.BROWSER})
         )
         if res.status == JobStatus.ESCALATE:
@@ -577,7 +636,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         final = str(res.meta.get("final_url") or "")
         items = _items_of(res) or []
         hits = sum(item_matches(i, Filters(words=f.words)) for i in items)
-        moved = bool(final) and final.rstrip("/") != page_url.rstrip("/")
+        moved = bool(final) and _same_place(final) != _same_place(page_url)
         if res.status != JobStatus.DONE or not moved or not _mostly_named(hits, len(items)):
             attempts.extend(res.attempts)
             why = "no search box" if not moved else f"{hits}/{len(items)} entries name the words"
@@ -613,7 +672,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         if key in submitted:  # this very form and fill already gave no listing in this run
             return None
         submitted.add(key)
-        res = await router.fetch(page_req.model_copy(update={"url": url, "form": post}))
+        res = await fetch_page(page_req.model_copy(update={"url": url, "form": post}))
         if res.status == JobStatus.ESCALATE:
             return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
         items = _items_of(res) or []
@@ -632,7 +691,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
     # -- 1. a form that worked on this site before; one that only takes free text waits for step 3's links
     saved_src: FetchResult | None = None
     if profile and profile.search_form_page:
-        saved_src = await router.fetch(page_req.model_copy(update={"url": profile.search_form_page}))
+        saved_src = await fetch_page(page_req.model_copy(update={"url": profile.search_form_page}))
         if saved_src.status == JobStatus.ESCALATE:
             return saved_src.model_copy(update={"attempts": attempts + list(saved_src.attempts)}), None
         attempts.extend(saved_src.attempts)
@@ -650,7 +709,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                 learned["search_url"] = template  # saved only if the results pass the checks
     if template:
         url = apply(template, words)
-        res = await router.fetch(page_req.model_copy(update={"url": url}))
+        res = await fetch_page(page_req.model_copy(update={"url": url}))
         if res.status == JobStatus.ESCALATE:
             return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
         if (
@@ -663,7 +722,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             # a results page whose entries the page's script loads (a JS app around a text-heavy shell): the
             # HTML route saw text but no entry that names the words (none, or menu/account links), a browser
             # renders them
-            rendered = await router.fetch(page_req.model_copy(update={"url": url, "start_route": Route.BROWSER}))
+            rendered = await fetch_page(page_req.model_copy(update={"url": url, "start_route": Route.BROWSER}))
             if rendered.status == JobStatus.ESCALATE:
                 return rendered.model_copy(update={"attempts": attempts + list(res.attempts + rendered.attempts)}), None
             if rendered.status == JobStatus.DONE and any(
@@ -698,7 +757,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             if not links:
                 break
             url, hit = links[0]
-            res = await router.fetch(page_req.model_copy(update={"url": url}))
+            res = await fetch_page(page_req.model_copy(update={"url": url}))
             if res.status == JobStatus.ESCALATE:
                 return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
             if not _listing(res, url, home):
@@ -719,7 +778,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                 + "/"
                 + "/".join(quote_plus(translit(w)) for w in sorted(remaining, key=words.lower().find))
             )
-            res = await router.fetch(page_req.model_copy(update={"url": deeper}))
+            res = await fetch_page(page_req.model_copy(update={"url": deeper}))
             if res.status == JobStatus.ESCALATE:
                 return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
             if _listing(res, deeper, home, 1) and named(res) > named(page):
@@ -740,7 +799,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             # The browsed page stands for some words only, and few of its entries name the rest (a make's page
             # with 1 of 35 entries naming the model): the site's own search form is likely to do better.
             for link in search_page_links(h.raw, str(h.meta.get("final_url") or f"https://{domain}/")):
-                src = await router.fetch(page_req.model_copy(update={"url": link}))
+                src = await fetch_page(page_req.model_copy(update={"url": link}))
                 if src.status == JobStatus.ESCALATE:
                     return src.model_copy(update={"attempts": attempts + list(src.attempts)}), None
                 attempts.extend(src.attempts)
@@ -766,7 +825,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             await _save(router, domain, search_form_page=None)
         else:
             for link in search_page_links(h.raw, str(h.meta.get("final_url") or f"https://{domain}/")):
-                src = await router.fetch(page_req.model_copy(update={"url": link}))
+                src = await fetch_page(page_req.model_copy(update={"url": link}))
                 if src.status == JobStatus.ESCALATE:
                     return src.model_copy(update={"attempts": attempts + list(src.attempts)}), None
                 attempts.extend(src.attempts)
@@ -775,14 +834,10 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                         learned["search_form_page"] = link  # saved only if the results pass the checks
                     return got
 
-        # -- 4. the site's search box, typed into in a browser (a box the page's script builds or submits)
-        if got := await via_box(str(h.meta.get("final_url") or f"https://{domain}/")):
-            return got
-
-        # -- 5. listing paths built like the site's own
+        # -- 4. listing paths built like the site's own
         slugs = [translit(w) for w in _tokens(words)]
         for url in guess_paths(h.raw, base, slugs):
-            res = await router.fetch(page_req.model_copy(update={"url": url}))
+            res = await fetch_page(page_req.model_copy(update={"url": url}))
             if res.status == JobStatus.ESCALATE:
                 return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
             attempts.extend(res.attempts)
@@ -793,6 +848,10 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                 learned.update(search_url=tpl, search_url_unusable=False)
                 route |= {"route_key": f"search_url:{tpl}", "browsed_url": url}
                 return await finish(res, url, f"listing {url}", set(f.words))
+
+        # -- 5. the site's search box, typed into in a browser (a box the page's script builds or submits)
+        if got := await via_box(str(h.meta.get("final_url") or f"https://{domain}/")):
+            return got
         notes.append(f"no link on https://{domain}/ names {' '.join(_tokens(words))}")
     elif h.status != JobStatus.DONE:
         notes.append(f"home page of {domain} could not be fetched ({h.status.value})")

@@ -33,6 +33,7 @@ from carstat.core.models import (
 from carstat.core.router.profiles import ProfileStore, SiteProfile
 
 log = logging.getLogger("carstat.router")
+SERVER_ERRORS = (500, 502, 504)  # the server failed the page itself (503 can be a challenge: not here)
 
 
 class Router:
@@ -146,6 +147,9 @@ class Router:
                     saw_empty = True
                     if res.status_code in (404, 410) and route >= Route.HTTP:
                         gone = True  # a browser (or stealth) would fetch the same missing page again
+                        break
+                    if res.status_code in SERVER_ERRORS and route >= Route.BROWSER:
+                        gone = True  # a real browser got the server's own error: stealth would get it too
                         break
                 if route == Route.STEALTH:
                     break

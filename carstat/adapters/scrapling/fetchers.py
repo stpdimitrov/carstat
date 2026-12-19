@@ -183,7 +183,9 @@ _FIND_BOX_JS = """
                  .join(" ");
     let score = (type === "search" ? 3 : 0) + (el.getAttribute("role") === "searchbox" ? 3 : 0);
     score += words.test(hint) ? 2 : 0;
-    if (/mail|password|user|login|postcode|zip|phone/i.test(hint)) continue;
+    const notQuery = new RegExp("mail|password|user|login|postcode|zip|phone|location|city|place|address"
+      + "|region|ort|stadt|plz|град", "i");
+    if (notQuery.test(hint)) continue;
     const r = el.getBoundingClientRect();
     score += r.top < 400 ? 1 : 0;  // the site's own search sits in its header
     if (score > bestScore) { best = el; bestScore = score; }
@@ -205,7 +207,12 @@ def _type_search(query: str) -> Any:
             return
         box = page.locator("[data-carstat-box]").first
         before = page.url
-        await box.click(timeout=5_000)
+        with contextlib.suppress(Exception):
+            await box.scroll_into_view_if_needed(timeout=3_000)
+        try:
+            await box.click(timeout=5_000)
+        except Exception:  # covered by a banner or a sticky header: focus it the way a script would
+            await box.focus()
         await box.fill("")
         await box.type(query, delay=60)  # keystrokes: script-built boxes listen to them, not to value
         await page.wait_for_timeout(400)
@@ -251,7 +258,7 @@ def _record_json(sink: list[dict[str, Any]]) -> Any:
         except Exception:  # a closed page, a bad body: not the page's answer we're after
             return
 
-    def setup(page: Any) -> None:
+    async def setup(page: Any) -> None:  # Scrapling's async sessions await page_setup
         page.on("response", on_response)
 
     return setup
@@ -275,10 +282,14 @@ def _prefer_data_calls(res: AdapterResult, calls: list[dict[str, Any]], url: str
         items = json_items(call.get("data"), str(res.final_url or url))
         if items and (best is None or len(items) > len(best[0])):
             best = (items, call)
-    if best is None or len(best[0]) < 2 * max(len(shown), 2):
+    if best is None:
         return res
     items, call = best
-    meta = {**res.meta, "data_call": {k: call.get(k) for k in ("url", "method", "post")}}
+    the_call = {k: call.get(k) for k in ("url", "method", "post")}
+    if len(items) < 2 * max(len(shown), 2):
+        # the page's own cards may still be the wrong list (filters, teasers): the caller compares by content
+        return res.model_copy(update={"meta": {**res.meta, "data_items": items, "data_items_call": the_call}})
+    meta = {**res.meta, "data_call": the_call}
     return res.model_copy(update={"data": {**data, "items": items}, "meta": meta})
 
 

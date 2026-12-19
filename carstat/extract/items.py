@@ -91,8 +91,9 @@ def _entry_id(el: Any) -> str | None:
     return v or None
 
 
-def _best_group(doc: Any) -> list[Any]:
-    best: tuple[float, list[Any]] = (0.0, [])
+def _groups(doc: Any) -> list[tuple[float, list[Any]]]:
+    """Repeated sibling groups that look like entries, best first (score, members)."""
+    found: list[tuple[float, list[Any]]] = []
     for parent in doc.iter():
         if not isinstance(parent.tag, str):
             continue
@@ -122,9 +123,14 @@ def _best_group(doc: Any) -> list[Any]:
             # many items with substantial text wins; nested richness (images, several fields) breaks ties
             richness = median([len(list(m.iter())) for m in members])
             score = len(members) ** 1.5 * min(med, 300) * (1 + min(richness, 40) / 40)
-            if score > best[0]:
-                best = (score, members)
-    return best[1]
+            found.append((score, members))
+    found.sort(key=lambda sm: -sm[0])
+    return found
+
+
+def _best_group(doc: Any) -> list[Any]:
+    groups = _groups(doc)
+    return groups[0][1] if groups else []
 
 
 _ICON = re.compile(r"\.svg(?:$|\?)|icon|logo|sprite|badge|flag|spacer|pixel|blank\.", re.I)
@@ -315,6 +321,33 @@ def decode_html(page: str | bytes) -> str:
     except LookupError:
         text = page.decode("utf-8", "replace")
     return _XML_DECL.sub("", text, count=1)
+
+
+def extract_item_groups(page_html: str | bytes, base_url: str, limit: int = 6) -> list[list[dict[str, Any]]]:
+    """The page's other candidate lists of entries, best scored first: when the biggest repeated group is
+    not the one asked for (a list of 165 filter options beside 20 results), a caller picks by content."""
+    page_html = decode_html(page_html)
+    try:
+        doc = lxml_html.fromstring(page_html)
+    except (ValueError, etree.ParserError):
+        return []
+    for bad in doc.xpath("|".join(f"//{t}" for t in _DROP)):
+        bad.drop_tree()
+    out: list[list[dict[str, Any]]] = []
+    seen: set[str] = set()
+    tree = doc.getroottree()
+    for _score, members in _groups(doc):
+        where = tree.getpath(members[0].getparent())
+        if where in seen:
+            continue
+        seen.add(where)
+        cards = [c for c in (_item(m, base_url) for m in members[:MAX_ITEMS]) if c.get("title") or c.get("url")]
+        cards = _same_site(cards, base_url)
+        if len(cards) >= MIN_ITEMS:
+            out.append(_links_by_id(cards, page_html, base_url))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def extract_items(page_html: str | bytes, base_url: str) -> list[dict[str, Any]]:
