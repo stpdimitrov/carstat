@@ -90,6 +90,50 @@ def _resolve(path: str, base_url: str, page_html: str) -> str:
     return urljoin(base_url, prefix + path)
 
 
+def rows_to_items(entries: list[dict[str, Any]], base_url: str, page_html: str = "") -> list[dict[str, Any]]:
+    """Entries of a JSON answer as items (title, url, id, price, a short text of the other fields).
+    An entry with few fields or no title is left out: menus and facets are not entries."""
+    items: list[dict[str, Any]] = []
+    for e in entries[:200]:
+        row = _flat(e)
+        if len(row) < MIN_FIELDS:
+            continue
+        title = _pick(row, _TITLE_KEYS)
+        if not isinstance(title, str) or len(title) < 3:
+            continue
+        link = _pick(row, _URL_KEYS)
+        item: dict[str, Any] = {"title": title[:300]}
+        if isinstance(link, str) and len(link) > 1:
+            url = _resolve(link, base_url, page_html)
+            if urlsplit(url).scheme in ("http", "https"):
+                item["url"] = url
+        ident = _pick(row, _ID_KEYS)
+        if ident is not None:
+            item["id"] = str(ident)
+        price = next((v for k, v in row.items() if "price" in k.lower()), None)
+        if price is not None:
+            item["price"] = str(price)
+        rest = [
+            f"{k.rsplit('.', 1)[-1]}: {v}"
+            for k, v in row.items()
+            if isinstance(v, str) and 0 < len(v) <= 80 and v != title and not v.startswith(("http", "/"))
+        ]
+        if rest:
+            item["text"] = " | ".join(rest[:25])
+        items.append(item)
+    return items
+
+
+def json_items(data: Any, base_url: str, page_html: str = "") -> list[dict[str, Any]]:
+    """The largest list of entries anywhere in a JSON value, as items ([] if none)."""
+    best: list[dict[str, Any]] = []
+    for entries in _entry_lists(data):
+        items = rows_to_items(entries, base_url, page_html)
+        if len(items) >= MIN_ENTRIES and len(items) > len(best):
+            best = items
+    return best
+
+
 def embedded_items(page_html: str, base_url: str) -> list[dict[str, Any]]:
     """The largest list of entries in the page's JSON scripts that have a title, as items ([] if none)."""
     best: list[dict[str, Any]] = []
@@ -98,35 +142,7 @@ def embedded_items(page_html: str, base_url: str) -> list[dict[str, Any]]:
             data = json.loads(block)
         except ValueError:
             continue
-        for entries in _entry_lists(data):
-            items: list[dict[str, Any]] = []
-            for e in entries[:200]:
-                row = _flat(e)
-                if len(row) < MIN_FIELDS:
-                    continue
-                title = _pick(row, _TITLE_KEYS)
-                if not isinstance(title, str) or len(title) < 3:
-                    continue
-                link = _pick(row, _URL_KEYS)
-                item: dict[str, Any] = {"title": title[:300]}
-                if isinstance(link, str) and len(link) > 1:
-                    url = _resolve(link, base_url, page_html)
-                    if urlsplit(url).scheme in ("http", "https"):
-                        item["url"] = url
-                ident = _pick(row, _ID_KEYS)
-                if ident is not None:
-                    item["id"] = str(ident)
-                price = next((v for k, v in row.items() if "price" in k.lower()), None)
-                if price is not None:
-                    item["price"] = str(price)
-                rest = [
-                    f"{k.rsplit('.', 1)[-1]}: {v}"
-                    for k, v in row.items()
-                    if isinstance(v, str) and 0 < len(v) <= 80 and v != title and not v.startswith(("http", "/"))
-                ]
-                if rest:
-                    item["text"] = " | ".join(rest[:25])
-                items.append(item)
-            if len(items) >= MIN_ENTRIES and len(items) > len(best):
-                best = items
+        items = json_items(data, base_url, page_html)
+        if len(items) > len(best):
+            best = items
     return best

@@ -32,6 +32,9 @@ class SiteProfile(BaseModel):
     search_url_unusable: bool = False  # its search page bounced to the front page: browse links instead
     # a page holding the site's own search form that worked (filled again for every query)
     search_form_page: str | None = None
+    # the site's own data call that answered a search (url, method, post; "{query}" where the words were):
+    # learned from a browser page, kept for api-anything to learn or for a person to check
+    data_call: dict[str, Any] | None = None
     # routes a person approved for this site (route keys like "search_url:<template>", "form:<page>", "browse");
     # a site+query run over any other route is held for review (the route is locked once confirmed)
     confirmed_routes: list[str] = Field(default_factory=list)

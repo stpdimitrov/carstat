@@ -15,7 +15,7 @@ import json
 import logging
 import re
 from typing import Any
-from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urljoin, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -329,6 +329,53 @@ def _json_total(res: FetchResult) -> FetchResult:
     return res.model_copy(update={"meta": {**res.meta, "pagination": f"API reports {note}", **found}})
 
 
+_VOLATILE = re.compile(r"^(?:utm_\w+|qid|sfid|sid|searchid|search_id|isnavigation|fbclid|gclid|_\w*|ts|t)$", re.I)
+
+
+def _stable(url: str) -> str:
+    """A results address without the per-visit parameters (tracking, search ids)."""
+    u = urlsplit(url)
+    q = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if not _VOLATILE.match(k)]
+    return u._replace(query=urlencode(q, safe="{}[]"), fragment="").geturl()
+
+
+def template_from(url: str, query: str) -> str | None:
+    """The address a search opened at, with the typed words as a placeholder: a template for any query.
+    'https://s/results?free=true&query=acme%20550&qId=9' -> 'https://s/results?free=true&query={query}'."""
+    q = clean_query(query)
+    words = [w.lower() for w in q.split()]
+    stable = _stable(url)
+    forms = [
+        (quote_plus(q), PLACEHOLDER),
+        (quote(q), PLACEHOLDER),
+        (q, PLACEHOLDER),
+        ("/".join(quote_plus(translit(w)) for w in words), "{query_path}"),
+        ("-".join(quote_plus(translit(w)) for w in words), "{query_slug}"),
+    ]
+    low = stable.lower()
+    for form, ph in forms:
+        i = low.find(form.lower())
+        if form and i > len(urlsplit(stable).scheme) + 3:
+            return stable[:i] + ph + stable[i + len(form) :]
+    return None
+
+
+def data_call_template(call: dict[str, Any], query: str) -> dict[str, Any]:
+    """A page's data call with the words as {query} where they appear (address or body)."""
+    q = clean_query(query)
+    out = {k: call.get(k) for k in ("url", "method", "post")}
+    for k in ("url", "post"):
+        v = out.get(k)
+        if isinstance(v, str):
+            for form in (quote_plus(q), quote(q), q):
+                if form and form.lower() in v.lower():
+                    i = v.lower().find(form.lower())
+                    out[k] = v[:i] + PLACEHOLDER + v[i + len(form) :]
+                    break
+    out["has_query"] = any(PLACEHOLDER in str(out.get(k) or "") for k in ("url", "post"))
+    return out
+
+
 def _api_listing(res: FetchResult, f: Filters, label: str) -> FetchResult:
     """An api-anything answer as a listing: its entries become items, narrowed like a page's, with a note
     that says what the op answered (a person reading an empty result sees why)."""
@@ -491,7 +538,8 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             res = _api_listing(res, f, f"{aa.get('site') or '?'}.{aa.get('op') or '?'}")
         return res, None
     domain = req.site.removeprefix("www.").strip("/")
-    page_req = req.model_copy(update={"query": None})  # the catalog already had its turn
+    # the catalog already had its turn; browser pages keep the JSON their own data calls answer
+    page_req = req.model_copy(update={"query": None, "capture_json": True})
     attempts = list(first.attempts)
     notes: list[str] = [f"looking for {f.describe()}"] if f.has_ranges else []
     profile = await router.profiles.get(domain)
@@ -505,8 +553,43 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         return res.model_copy(update={"attempts": merged, "meta": {**res.meta, "site_search": full, **route}}), url
 
     async def finish(res: FetchResult, url: str, note: str, words_left: set[str]) -> tuple[FetchResult, str | None]:
+        call = res.meta.get("data_call")
+        if isinstance(call, dict) and call.get("url"):
+            # the entries came from the page's own data call: the site's search API, kept for the profile
+            learned["data_call"] = data_call_template(call, words)
+            note += f"; entries from the page's data call {str(call['url'])[:120]}"
         res, how = apply_filters(await _pages(router, page_req, res, url), f, words_left)
         return done(res, url, note + how)
+
+    typed: set[str] = set()
+
+    async def via_box(page_url: str) -> tuple[FetchResult, str | None] | None:
+        """Type the words into the page's search box in a browser, as a person would; the address the results
+        open at becomes the site's search template ({query} where the words were)."""
+        if page_url in typed or req.max_route < Route.BROWSER or Route.BROWSER not in router.adapters:
+            return None
+        typed.add(page_url)
+        res = await router.fetch(
+            page_req.model_copy(update={"url": page_url, "type_query": words, "start_route": Route.BROWSER})
+        )
+        if res.status == JobStatus.ESCALATE:
+            return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+        final = str(res.meta.get("final_url") or "")
+        items = _items_of(res) or []
+        hits = sum(item_matches(i, Filters(words=f.words)) for i in items)
+        moved = bool(final) and final.rstrip("/") != page_url.rstrip("/")
+        if res.status != JobStatus.DONE or not moved or not _mostly_named(hits, len(items)):
+            attempts.extend(res.attempts)
+            why = "no search box" if not moved else f"{hits}/{len(items)} entries name the words"
+            notes.append(f"typing into the search box on {page_url} gave no listing ({why})")
+            return None
+        tpl = template_from(final, words)
+        if tpl:
+            learned.update(search_url=tpl, search_url_unusable=False)
+            route["route_key"] = f"search_url:{tpl}"
+        else:
+            route["route_key"] = f"typed:{page_url}"
+        return await finish(res, final, f"typed into the search box on {page_url}: {final}", set(f.words))
 
     async def get_home() -> FetchResult:
         nonlocal home
@@ -665,6 +748,8 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                     if got[0].status in (JobStatus.DONE, JobStatus.NO_DATA):
                         learned["search_form_page"] = link
                     return got
+            if got := await via_box(f"https://{domain}/"):
+                return got
             notes.append(f"few entries on {used} name {' '.join(sorted(remaining))} and no search form did better")
         if used is not None:
             if saved_src is not None:  # the site's own category pages answer: a free-text side form isn't needed
@@ -690,7 +775,11 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                         learned["search_form_page"] = link  # saved only if the results pass the checks
                     return got
 
-        # -- 4. listing paths built like the site's own
+        # -- 4. the site's search box, typed into in a browser (a box the page's script builds or submits)
+        if got := await via_box(str(h.meta.get("final_url") or f"https://{domain}/")):
+            return got
+
+        # -- 5. listing paths built like the site's own
         slugs = [translit(w) for w in _tokens(words)]
         for url in guess_paths(h.raw, base, slugs):
             res = await router.fetch(page_req.model_copy(update={"url": url}))

@@ -41,30 +41,6 @@ CASES: list[tuple[str, str]] = [
     ("iaai.com", "BMW 540"),
 ]
 
-# Search pages a person set for sites whose search can't be found from their pages (a script-built search box,
-# or a search that takes the site's own make/model ids). Applied to the run's site profiles like
-# `PATCH /v1/sites/{domain} {"search_url": ...}`; --no-seeds runs discovery alone.
-SEEDS: dict[str, str] = {
-    # the home page has no form or search link (built by script); keyword search inside used cars
-    "willhaben.at": "https://www.willhaben.at/iad/gebrauchtwagen/auto/gebrauchtwagenboerse?keyword={query}",
-    # an Angular search box with no name; the results page renders in a browser
-    "copart.com": "https://www.copart.com/lotSearchResults?free=true&query={query}",
-    # search by ids only (brandId=10 BMW, models[]=130 540, from carmodel.php?brandId=10): fixed for this case
-    "cars.bg": "https://www.cars.bg/carslist.php?subm=1&add_search=1&typeoftransport=1&brandId=10&models[]=130",
-}
-
-
-async def seed(profiles: Any, sites: list[str]) -> None:
-    from carstat.core.router.profiles import SiteProfile
-
-    for site in sites:
-        if site in SEEDS:
-            p = await profiles.get(site) or SiteProfile(domain=site)
-            p.search_url, p.search_url_unusable = SEEDS[site], False
-            if (key := f"search_url:{SEEDS[site]}") not in p.confirmed_routes:
-                p.confirmed_routes.append(key)
-            await profiles.put(p)
-
 
 def judge(res: Any, query: str) -> dict[str, Any]:
     from carstat.discovery.query import item_matches, parse
@@ -100,7 +76,6 @@ async def run(
     pages: int,
     timeout: int,
     dump: str | None = None,
-    seeds: bool = True,
 ) -> list[dict[str, Any]]:
     from carstat.app import build_app
     from carstat.core.models import FetchRequest, Route
@@ -108,8 +83,6 @@ async def run(
 
     out = []
     async with build_app(use_db=False) as app:
-        if seeds:
-            await seed(app.router.profiles, [site for site, _ in cases])
         for site, query in cases:
             req = FetchRequest(site=site, query=query, max_route=Route[max_route.upper()], max_pages=pages)
             t = time.monotonic()
@@ -139,13 +112,12 @@ def main() -> None:
     ap.add_argument("--timeout", type=int, default=420, help="seconds per case")
     ap.add_argument("--keep-profiles", action="store_true", help="use the normal CARSTAT_HOME (learned recipes kept)")
     ap.add_argument("--out", help="write all rows as JSON here")
-    ap.add_argument("--no-seeds", action="store_true", help="don't set the SEEDS search pages: discovery alone")
     ap.add_argument("--dump", help="save the last page seen for every case that isn't ok in this folder")
     a = ap.parse_args()
     if not a.keep_profiles:
         os.environ["CARSTAT_HOME"] = tempfile.mkdtemp(prefix="carstat-regress-")
     cases = [c for c in CASES if not a.sites or c[0] in a.sites]
-    rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump, not a.no_seeds))
+    rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump))
     print("\n| site | query | verdict | items (matching) | pages | why |\n|---|---|---|---|---|---|")
     for r in rows:
         print(

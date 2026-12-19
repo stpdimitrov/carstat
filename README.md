@@ -150,6 +150,19 @@ or a `search_url` path template with `{query_path}` (`word/word`) / `{query_slug
 the site's own listing URLs. Sign-in and captcha pages are never taken as a listing: such sites end
 `needs_human`.
 
+**Typing into the search box (browser).** When the page has no form Carstat can read (a search box the page's
+script builds, an Angular/React box with no name), a browser opens the home page, types the words into its
+search box as a person would and presses Enter. The address the results open at, with the words replaced by
+`{query}` (per-visit parameters such as `qId`, `sfId`, `utm_*` dropped), becomes the site's `search_url`, so
+the next query, any make or model, goes straight to it.
+
+**The page's own data calls.** Browser pages keep the JSON their own XHR/fetch calls answer. When a call holds
+far more entries than the page renders (results drawn by script, "load more" lists), those entries are the
+listing, and the call (address, method, body, `{query}` where the words were) is saved on the site profile as
+`data_call`. Entries kept in the page's JSON scripts (`__NEXT_DATA__`) are read the same way.
+api-anything's `learn` needs a trigger template plus three real example argument sets, so a saved `data_call`
+is what to hand it once a site has answered three different queries.
+
 **Regression over real sites.** `uv run python scripts/site_regress.py [sites...] [--max http|browser|stealth]` (default stealth)
 runs ~10 site + query cases live (no Postgres, fresh CARSTAT_HOME) and prints a verdict per site: ok, partial
 (some items miss the words/range: a bug), no_data, blocked.
