@@ -20,11 +20,13 @@ from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlsplit
 from lxml import etree
 from lxml import html as lxml_html
 
-from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Route
+from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Outcome, Route
 from carstat.core.router import Router
 from carstat.discovery.forms import best_fill, read_forms, search_page_links
 from carstat.discovery.pagination import json_total, paginate
 from carstat.discovery.query import Filters, item_matches, merge, parse
+from carstat.discovery.utility import is_utility
+from carstat.extract.api_rows import api_rows, describe
 from carstat.extract.items import decode_html, extract_items
 
 log = logging.getLogger("carstat.site_search")
@@ -261,6 +263,8 @@ def find_query_links(page: str | bytes, base_url: str, query: str) -> list[tuple
         u = urlsplit(url)
         if u.hostname != host or _is_root(url) or _DETAIL_ID.search(u.path):
             continue
+        if is_utility([p for p in u.path.split("/") if p]):  # "sell your acme", a dealer's own page
+            continue
         path = unquote(u.path).lower()
         words = set(_TOKEN.findall(path)) | set(_TOKEN.findall((a.text_content() or "").lower()))
         hit = {t for t in want if _named(t, words)}
@@ -321,6 +325,21 @@ def _json_total(res: FetchResult) -> FetchResult:
     return res.model_copy(update={"meta": {**res.meta, "pagination": f"API reports {note}", **found}})
 
 
+def _api_listing(res: FetchResult, f: Filters, label: str) -> FetchResult:
+    """An api-anything answer as a listing: its entries become items, narrowed like a page's, with a note
+    that says what the op answered (a person reading an empty result sees why)."""
+    rows = api_rows(res.data)
+    if rows is None:
+        note = f"api-anything {label} answered {describe(res.data)}, not a list of entries"
+        return res.model_copy(update={"meta": {**res.meta, "site_search": note}})
+    res = res.model_copy(update={"data": {"items": rows, "source": "api"}})
+    res, how = apply_filters(res, f, set(f.words))
+    note = f"api-anything {label}: {len(rows)} entries{how}"
+    if not rows:
+        res = res.model_copy(update={"status": JobStatus.NO_DATA, "data": None})
+    return res.model_copy(update={"meta": {**res.meta, "site_search": note}})
+
+
 async def _pages(router: Router, req: FetchRequest, res: FetchResult, url: str) -> FetchResult:
     """Follow the listing's next pages (req.max_pages) and add a note on how far it went."""
     from carstat.config import get_settings
@@ -333,6 +352,11 @@ async def _home(router: Router, req: FetchRequest, domain: str) -> FetchResult:
 
 
 _WALL = re.compile(rb"type=[\"']?password|g-recaptcha|h-captcha|cf-turnstile|data-sitekey", re.I)
+
+
+def named_left(res: FetchResult, words: set[str]) -> int:
+    """Entries on a page that name every one of `words`."""
+    return sum(item_matches(i, Filters(words=sorted(words))) for i in _items_of(res) or [])
 
 
 def _mostly_named(hits: int, total: int) -> bool:
@@ -349,11 +373,14 @@ def _listing(res: FetchResult, url: str, home: FetchResult | None, min_items: in
     return len(items) >= 3 or not (res.raw and _WALL.search(res.raw[:400_000]))
 
 
-def guess_paths(page: str | bytes, base_url: str, words: list[str], limit: int = 2) -> list[str]:
+def guess_paths(page: str | bytes, base_url: str, words: list[str], limit: int = 3) -> list[str]:
     """Listing URLs built the way the site builds its own: <section>/<word>/<word> (e.g. /shop/acme/550).
 
     Sections come from the home page: the most common first path segment among its non-entry links
-    (/obiavi/..., /catalog/...), in page order. Only tried when nothing on the page links to the words.
+    (/obiavi/..., /catalog/...). Within it, the sub-sections the page links most deeply into come first
+    (a big category has many links under it; "post an ad" has one), page order breaks ties. Utility pages
+    (account, post an ad, help, a company's own page) are never a section. Only tried when nothing on the
+    page links to the words.
     """
     text = decode_html(page)
     try:
@@ -362,15 +389,18 @@ def guess_paths(page: str | bytes, base_url: str, words: list[str], limit: int =
         return []
     host = urlsplit(base_url).hostname
     entries = {i.get("url") for i in extract_items(text, base_url) if isinstance(i, dict)}
-    paths: list[list[str]] = []
+    multi: list[list[str]] = []
+    under: dict[tuple[str, str], int] = {}  # (section, sub) -> links at or below it
     for a in doc.iter("a"):
         url = urljoin(base_url, (a.get("href") or "").strip()).split("#")[0].split("?")[0]
         u = urlsplit(url)
         segs = [p for p in u.path.split("/") if p]
-        if u.hostname != host or not segs or url in entries or _DETAIL_ID.search(u.path) or len(segs) > 2:
+        if u.hostname != host or len(segs) < 2 or url in entries or _DETAIL_ID.search(u.path) or is_utility(segs):
             continue
-        paths.append(segs)
-    multi = [p for p in paths if len(p) == 2]
+        key = (segs[0], segs[1])
+        under[key] = under.get(key, 0) + 1
+        if len(segs) == 2:
+            multi.append(segs)
     if not multi:
         return []
     counts: dict[str, int] = {}
@@ -379,14 +409,13 @@ def guess_paths(page: str | bytes, base_url: str, words: list[str], limit: int =
     top = max(counts, key=lambda k: counts[k])
     if counts[top] < 2:
         return []
-    slug = "/".join(quote_plus(w) for w in words)
-    out: list[str] = []
+    subs: list[str] = []
     for p in multi:
-        if p[0] == top and (cand := f"https://{host}/{p[0]}/{p[1]}/{slug}") not in out:
-            out.append(cand)
-        if len(out) >= limit:
-            break
-    return out
+        if p[0] == top and p[1] not in subs:
+            subs.append(p[1])
+    subs.sort(key=lambda sub: -under.get((top, sub), 0))  # stable: page order breaks ties
+    slug = "/".join(quote_plus(w) for w in words)
+    return [f"https://{host}/{top}/{sub}/{slug}" for sub in subs[:limit]]
 
 
 async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | None]:
@@ -453,7 +482,10 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         aa_meta = first.meta.get("apianything")
         aa: dict[str, Any] = aa_meta if isinstance(aa_meta, dict) else {}
         key = f"api:{aa.get('site') or ''}:{aa.get('op') or ''}"
-        return _json_total(first.model_copy(update={"meta": {**first.meta, "route_key": key}})), None
+        res = _json_total(first.model_copy(update={"meta": {**first.meta, "route_key": key}}))
+        if res.status == JobStatus.DONE:
+            res = _api_listing(res, f, f"{aa.get('site') or '?'}.{aa.get('op') or '?'}")
+        return res, None
     domain = req.site.removeprefix("www.").strip("/")
     page_req = req.model_copy(update={"query": None})  # the catalog already had its turn
     attempts = list(first.attempts)
@@ -588,6 +620,28 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                 page, used, remaining = res, deeper, set()
             else:
                 attempts.extend(res.attempts)
+                n_items = len(_items_of(res) or [])
+                notes.append(
+                    f"narrower page {deeper} not used ({res.status.value}, {n_items} items, {named(res)} name "
+                    f"{' '.join(f.words)}; {named(page)} on the browsed page)"
+                )
+        if (
+            used is not None
+            and remaining
+            and not _mostly_named(named_left(page, remaining), len(_items_of(page) or []))
+        ):
+            # The browsed page stands for some words only, and few of its entries name the rest (a make's page
+            # with 1 of 35 entries naming the model): the site's own search form is likely to do better.
+            for link in search_page_links(h.raw, str(h.meta.get("final_url") or f"https://{domain}/")):
+                src = await router.fetch(page_req.model_copy(update={"url": link}))
+                if src.status == JobStatus.ESCALATE:
+                    return src.model_copy(update={"attempts": attempts + list(src.attempts)}), None
+                attempts.extend(src.attempts)
+                if got := await via_form(src, link, rich_only=False):
+                    if got[0].status in (JobStatus.DONE, JobStatus.NO_DATA):
+                        learned["search_form_page"] = link
+                    return got
+            notes.append(f"few entries on {used} name {' '.join(sorted(remaining))} and no search form did better")
         if used is not None:
             if saved_src is not None:  # the site's own category pages answer: a free-text side form isn't needed
                 await _save(router, domain, search_form_page=None)
@@ -631,6 +685,9 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         notes.append(f"home page of {domain} could not be fetched ({h.status.value})")
 
     hint = f'set a search or listing page: PATCH /v1/sites/{domain} {{"search_url": "https://{domain}/...{{query}}"}}'
+    wall = wall_note(h.attempts)
+    if wall:
+        hint = wall  # a search page on a walled site is behind the same wall
     base_res = home or first
     status = JobStatus.NOT_FOUND if base_res.status == JobStatus.NOT_FOUND else JobStatus.NEEDS_HUMAN
     return base_res.model_copy(
@@ -641,6 +698,22 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             "meta": {**base_res.meta, "site_search": "; ".join([*notes, hint])},
         }
     ), None
+
+
+def wall_note(attempts: list[Attempt]) -> str | None:
+    """Why a site stayed behind its bot wall, and what would get past it (None: no wall was seen)."""
+    blocked = [a for a in attempts if a.outcome == Outcome.BLOCKED]
+    if not blocked:
+        return None
+    why = blocked[-1].detail or "bot wall"
+    stealth = [a for a in attempts if a.route == Route.STEALTH]
+    if any(a.outcome == Outcome.SKIPPED and "max_route" in a.detail for a in stealth):
+        return f"blocked ({why}); the stealth rung is above this request's max_route: allow max_route=stealth"
+    if any(a.outcome == Outcome.SKIPPED and "disabled" in a.detail for a in stealth):
+        return f"blocked ({why}); the stealth rung is disabled on this worker"
+    if any(a.outcome not in (Outcome.SKIPPED, Outcome.OK) for a in stealth):
+        return f"blocked ({why}), still blocked after stealth: needs a person, a proxy (CARSTAT_PROXY) or cookies"
+    return f"blocked ({why})"
 
 
 async def _save(router: Router, domain: str, **changes: Any) -> None:

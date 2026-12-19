@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from carstat.extract.api_rows import api_rows
 from carstat.normalize.parse import key_of, parse_price
 from carstat.normalize.registry import BaseRecord, all_schemas, get_schema
 from carstat.normalize.sites import get_mapping
@@ -54,15 +55,13 @@ def _jsonld_items(items: list[Any]) -> list[dict[str, Any]]:
 
 def extract_rows(data: Any) -> tuple[list[dict[str, Any]], str]:
     """Returns (rows, kind). kind: api | fields | jsonld | page."""
-    if isinstance(data, dict) and isinstance(data.get("rows"), list) and isinstance(data.get("columns"), list):
-        cols = data["columns"]
-        return [dict(zip(cols, r, strict=False)) for r in data["rows"] if isinstance(r, list)], "api"
-    if isinstance(data, list):
-        return [r if isinstance(r, dict) else {"value": r} for r in data], "api"
-    if not isinstance(data, dict):
-        return ([{"value": data}] if data is not None else []), "api"
-    if "json_ld" not in data and "fields" not in data:  # single api-anything object
-        return [data], "api"
+    if not isinstance(data, dict) or ("json_ld" not in data and "fields" not in data):  # an api-anything answer
+        rows = api_rows(data)  # a table, a list, or the list an object wraps ({"items": [...]}, {"results": [...]})
+        if rows is not None:
+            return rows, "api"
+        if not isinstance(data, dict):
+            return ([{"value": data}] if data is not None else []), "api"
+        return [data], "api"  # a single object
     fields = data.get("fields") or {}
     if fields and any(fields.values()):
         n = max(len(v) for v in fields.values())

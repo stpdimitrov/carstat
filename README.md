@@ -150,7 +150,7 @@ or a `search_url` path template with `{query_path}` (`word/word`) / `{query_slug
 the site's own listing URLs. Sign-in and captcha pages are never taken as a listing: such sites end
 `needs_human`.
 
-**Regression over real sites.** `uv run python scripts/site_regress.py [sites...] [--max browser|stealth]`
+**Regression over real sites.** `uv run python scripts/site_regress.py [sites...] [--max http|browser|stealth]` (default stealth)
 runs ~10 site + query cases live (no Postgres, fresh CARSTAT_HOME) and prints a verdict per site: ok, partial
 (some items miss the words/range: a bug), no_data, blocked.
 

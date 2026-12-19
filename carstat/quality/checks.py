@@ -124,6 +124,9 @@ def check(
         from carstat.discovery.site_search import translit  # paths are built from transliterated words
 
         left = [w for w in f.words if w not in on_path and translit(w).lower() not in on_path]
+        if str(res.meta.get("route_key") or "").startswith("api:"):
+            # an API op's answer to its own search for the words: its rows need not repeat them ("lots")
+            left = []
         ranges = Filters(**{**f.model_dump(), "words": []})
 
         def fits(i: Any) -> bool:  # a word as typed or transliterated (бмв -> bmv), then the ranges

@@ -1,9 +1,10 @@
 """Live regression over real sites: site + query -> did Carstat return the right listings?
 
-    uv run python scripts/site_regress.py                    # all cases, up to the browser rung
-    uv run python scripts/site_regress.py --max stealth      # also allow the stealth rung
+    uv run python scripts/site_regress.py                    # all cases, every rung (stealth after a block)
+    uv run python scripts/site_regress.py --max browser      # stop below stealth (faster, walled sites fail)
     uv run python scripts/site_regress.py mobile.bg cars.bg  # only these sites
     uv run python scripts/site_regress.py --pages 3 --out /tmp/regress.json
+    uv run python scripts/site_regress.py --dump /tmp/regress-pages   # last page of every case that isn't ok
 
 Each case runs the same code as a job (site search -> pages -> filters) without Postgres; learned site recipes
 go to a fresh CARSTAT_HOME unless --keep-profiles. Verdicts:
@@ -69,7 +70,9 @@ def judge(res: Any, query: str) -> dict[str, Any]:
     return row
 
 
-async def run(cases: list[tuple[str, str]], max_route: str, pages: int, timeout: int) -> list[dict[str, Any]]:
+async def run(
+    cases: list[tuple[str, str]], max_route: str, pages: int, timeout: int, dump: str | None = None
+) -> list[dict[str, Any]]:
     from carstat.app import build_app
     from carstat.core.models import FetchRequest, Route
     from carstat.discovery import site_search
@@ -82,6 +85,11 @@ async def run(cases: list[tuple[str, str]], max_route: str, pages: int, timeout:
             try:
                 res, _url = await asyncio.wait_for(site_search.fetch(app.router, req), timeout)
                 row = judge(res, query)
+                if dump and row["verdict"] != "ok" and res.raw:
+                    # the last page the run saw (wall, wrong page, empty listing): to see why without a rerun
+                    os.makedirs(dump, exist_ok=True)
+                    with open(os.path.join(dump, f"{site}.html"), "wb") as fh:
+                        fh.write(res.raw)
             except TimeoutError:
                 row = {"status": "error", "verdict": "blocked", "why": f"timed out after {timeout}s"}
             except Exception as e:  # report and go on
@@ -95,16 +103,17 @@ async def run(cases: list[tuple[str, str]], max_route: str, pages: int, timeout:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("sites", nargs="*", help="only these sites")
-    ap.add_argument("--max", default="browser", choices=["http", "browser", "stealth"])
+    ap.add_argument("--max", default="stealth", choices=["http", "browser", "stealth"])
     ap.add_argument("--pages", type=int, default=3, help="listing pages per case (0 = all)")
     ap.add_argument("--timeout", type=int, default=420, help="seconds per case")
     ap.add_argument("--keep-profiles", action="store_true", help="use the normal CARSTAT_HOME (learned recipes kept)")
     ap.add_argument("--out", help="write all rows as JSON here")
+    ap.add_argument("--dump", help="save the last page seen for every case that isn't ok in this folder")
     a = ap.parse_args()
     if not a.keep_profiles:
         os.environ["CARSTAT_HOME"] = tempfile.mkdtemp(prefix="carstat-regress-")
     cases = [c for c in CASES if not a.sites or c[0] in a.sites]
-    rows = asyncio.run(run(cases, a.max, a.pages, a.timeout))
+    rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump))
     print("\n| site | query | verdict | items (matching) | pages | why |\n|---|---|---|---|---|---|")
     for r in rows:
         print(
