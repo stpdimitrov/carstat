@@ -12,6 +12,7 @@ processes, so each process takes the first free slot (an flock on `<slot>.lock`)
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import logging
 import os
@@ -48,10 +49,8 @@ def _fast_solver_session(idle_ms: int = 5_000) -> type:
     class FastSolverSession(AsyncStealthySession):
         @staticmethod
         async def _wait_for_networkidle(page: Any, timeout: int | None = None) -> None:
-            try:
+            with contextlib.suppress(Exception):  # never idle: go on with the loaded DOM
                 await page.wait_for_load_state("networkidle", timeout=min(timeout or idle_ms, idle_ms))
-            except Exception:  # never idle: go on with the loaded DOM
-                pass
 
         async def _cloudflare_solver(self, page: Any, _attempts: int = 0) -> None:
             if _attempts == 0 and page.frame(url=cf_frame) is None:
