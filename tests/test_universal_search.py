@@ -75,7 +75,7 @@ async def test_record_json_keeps_only_data_calls():
         def on(self, ev, fn):
             handlers.append(fn)
 
-    _record_json(sink)(Page())
+    await _record_json(sink)(Page())
     await handlers[0](Resp("xhr", "application/json", b'{"a": [1]}'))
     await handlers[0](Resp("document", "application/json", b"{}"))
     await handlers[0](Resp("fetch", "text/html", b"<p>"))

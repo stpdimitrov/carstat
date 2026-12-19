@@ -10,7 +10,6 @@ from pydantic import field_validator
 
 from carstat.normalize.parse import parse_number
 from carstat.normalize.registry import BaseRecord, register
-from carstat.normalize.sites import site_mapping
 
 # ISO 3779: 17 chars, no I/O/Q
 VIN_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b")
@@ -19,6 +18,7 @@ VIN_MASKED_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{9,16}\*{1,8}(?![A-Z0-9*])")
 _TITLE_RE = re.compile(r"^\s*((?:19|20)\d{2})\s+([A-Za-z][\w-]*(?:\s+Benz)?)\s+(.+?)\s*$")
 _MILEAGE_RE = re.compile(r"([\d][\d,.\s]*)\s*(mi|miles|km|kms)\b", re.I)
 _LOT_RE = re.compile(r"\b(?:stock|lot|item)\s*(?:#|no\.?|number)?\s*:?\s*([A-Z0-9-]{4,})", re.I)
+_MONEY_PAIR_RE = re.compile(r"(?:^|[|;\n]\s*|\s)([A-Za-z][A-Za-z ]{1,24}?):?\s*([$€£]\s?[\d,.]+\s*(?:[A-Z]{3})?)")
 
 
 @register
@@ -26,6 +26,7 @@ class Vehicle(BaseRecord):
     name = "vehicle"
     jsonld_types = ("Vehicle", "Car", "Motorcycle", "MotorizedBicycle", "BusOrCoach")
     detect_keys = ("vin", "odometer", "mileage", "mileagefromodometer", "modelyear")
+    detect_text = re.compile(rf"{VIN_RE.pattern}|{VIN_MASKED_RE.pattern}|(?i:{_MILEAGE_RE.pattern})")
     aliases: ClassVar[dict[str, tuple[str, ...]]] = BaseRecord.aliases | {
         "vin": ("vin", "vehicleidentificationnumber", "chassis"),
         "year": ("year", "modelyear", "vehiclemodeldate", "productiondate"),
@@ -114,6 +115,12 @@ class Vehicle(BaseRecord):
             m = _LOT_RE.search(text)
             if m:
                 data["source_lot_id"] = m.group(1)
+        # "Label: $86,067 USD" in free text: a money figure that isn't the asking price (an estimate, a bid)
+        # is kept as an attribute under its own label
+        for m in _MONEY_PAIR_RE.finditer(str(data.get("description") or "")):
+            key = re.sub(r"\W+", "_", m.group(1).strip().lower()).strip("_")
+            if key and key not in ("price", "preis", "цена", "prix", "precio", "prezzo", "cena"):
+                data.setdefault("attributes", {}).setdefault(key, m.group(2).strip())
         if not data.get("source_lot_id") and data.get("url"):
             # .../VehicleDetail/46810409~US, .../lot/12345 -> trailing numeric id
             m = re.search(r"/(\d{5,})(?:[~/?#]|$)", str(data["url"]))
@@ -127,14 +134,3 @@ class Vehicle(BaseRecord):
         if vin or self.source_lot_id:
             return f"v:{vin or ''}:{source or ''}:{self.source_lot_id or ''}"
         return super().dedupe_key(source)
-
-
-@site_mapping("iaai", "vehicle")
-def _iaai(row: dict[str, Any]) -> dict[str, Any]:
-    # api-anything iaai.searchVehicles -> {title, url, details}; details is free text the schema parses.
-    out = {"title": row.get("title"), "url": row.get("url"), "description": row.get("details")}
-    # ACV = IAA's actual-cash-value estimate, not a price: keep it as an attribute (tracked in history).
-    m = re.search(r"ACV:?\s*([$€£]?\s?[\d,.]+\s*(?:[A-Z]{3})?)", str(row.get("details") or ""))
-    if m:
-        out["acv"] = m.group(1).strip()
-    return out

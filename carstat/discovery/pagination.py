@@ -267,14 +267,17 @@ async def paginate(
             break
         if final in seen - {nxt} or urlsplit(final).path in ("", "/") or res.raw == page.raw:
             stop = f"page {len(pages) + 1} repeated an earlier page"
+            complete = not (total and len(pages) < total)  # the site counts more pages than were read
             break
         new = [i for i in got if _key(i) not in keys]
         if not new:
             stop = f"page {len(pages) + 1} had no new items"
+            complete = not (total and len(pages) < total)  # the site counts more pages than were read
             break
         same = [i for i in new if _shape(i) in kinds]
         if not same:
             stop = f"page {len(pages) + 1} lists something else (no more entries)"
+            complete = not (total and len(pages) < total)  # the site counts more pages than were read
             break
         last = len(same) < len(new)  # the entries end on this page; the rest is other links
         new = same
