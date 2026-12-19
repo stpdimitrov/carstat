@@ -570,6 +570,23 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         res = await router.fetch(page_req.model_copy(update={"url": url}))
         if res.status == JobStatus.ESCALATE:
             return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+        if (
+            res.status == JobStatus.DONE
+            and not _items_of(res)
+            and res.route == Route.HTTP
+            and req.max_route >= Route.BROWSER
+            and Route.BROWSER in router.adapters
+        ):
+            # a results page whose entries the page's script loads (a JS app around a text-heavy shell): the
+            # HTML route saw text but no entries, a browser renders them
+            rendered = await router.fetch(page_req.model_copy(update={"url": url, "start_route": Route.BROWSER}))
+            if rendered.status == JobStatus.ESCALATE:
+                return rendered.model_copy(update={"attempts": attempts + list(res.attempts + rendered.attempts)}), None
+            if rendered.status == JobStatus.DONE and _items_of(rendered):
+                attempts.extend(res.attempts)
+                res = rendered
+            else:
+                attempts.extend(rendered.attempts)
         if res.status == JobStatus.DONE and not landed_on_home(res, url, home):
             route["route_key"] = f"search_url:{template}"
             return await finish(res, url, url, set(f.words))
