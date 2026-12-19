@@ -5,6 +5,7 @@
     uv run python scripts/site_regress.py mobile.bg cars.bg  # only these sites
     uv run python scripts/site_regress.py --pages 3 --out /tmp/regress.json
     uv run python scripts/site_regress.py --dump /tmp/regress-pages   # last page of every case that isn't ok
+    uv run python scripts/site_regress.py --set holdout      # only sites the code was never tuned on
 
 Each case runs the same code as a job (site search -> pages -> filters) without Postgres; learned site recipes
 go to a fresh CARSTAT_HOME unless --keep-profiles. Verdicts:
@@ -39,6 +40,21 @@ CASES: list[tuple[str, str]] = [
     ("cars.com", "BMW 540 from 2020 to 2024"),
     ("copart.com", "BMW 540"),
     ("iaai.com", "BMW 540"),
+]
+
+# Sites never looked at while the code was written or fixed: the honest score. Do not tune code against these;
+# when one fails, fix the general step it shows and move the site to CASES, then add a new unseen site here.
+HOLDOUT: list[tuple[str, str]] = [
+    ("autobazar.eu", "Skoda Octavia"),
+    ("sauto.cz", "Skoda Octavia from 2018 to 2022"),
+    ("subito.it", "Fiat Panda"),
+    ("coches.net", "Seat Leon from 2019 to 2023"),
+    ("marktplaats.nl", "Volkswagen Golf"),
+    ("bilbasen.dk", "Volkswagen Golf"),
+    ("lacentrale.fr", "Peugeot 308"),
+    ("cargurus.com", "Honda Civic from 2018 to 2022"),
+    ("autotrader.ca", "Honda Civic"),
+    ("carsales.com.au", "Toyota Corolla"),
 ]
 
 
@@ -107,6 +123,7 @@ async def run(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("sites", nargs="*", help="only these sites")
+    ap.add_argument("--set", default="all", choices=["dev", "holdout", "all"], help="which cases (default all)")
     ap.add_argument("--max", default="stealth", choices=["http", "browser", "stealth"])
     ap.add_argument("--pages", type=int, default=3, help="listing pages per case (0 = all)")
     ap.add_argument("--timeout", type=int, default=420, help="seconds per case")
@@ -116,7 +133,8 @@ def main() -> None:
     a = ap.parse_args()
     if not a.keep_profiles:
         os.environ["CARSTAT_HOME"] = tempfile.mkdtemp(prefix="carstat-regress-")
-    cases = [c for c in CASES if not a.sites or c[0] in a.sites]
+    pool = {"dev": CASES, "holdout": HOLDOUT, "all": CASES + HOLDOUT}[a.set]
+    cases = [c for c in pool if not a.sites or c[0] in a.sites]
     rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump))
     print("\n| site | query | verdict | items (matching) | pages | why |\n|---|---|---|---|---|---|")
     for r in rows:
@@ -124,6 +142,14 @@ def main() -> None:
             f"| {r['site']} | {r['query']} | {r['verdict']} | {r.get('items', 0)} ({r.get('matching', '-')}) "
             f"| {r.get('pages') or '-'} | {str(r.get('why', '')).replace('|', '/')[:160]} |"
         )
+    unseen = {site for site, _ in HOLDOUT}
+    for label, part in (
+        ("dev", [r for r in rows if r["site"] not in unseen]),
+        ("holdout", [r for r in rows if r["site"] in unseen]),
+    ):
+        if part:
+            ok = sum(r["verdict"] == "ok" for r in part)
+            print(f"{label}: {ok}/{len(part)} ok")
     if a.out:
         with open(a.out, "w") as fh:
             json.dump(rows, fh, indent=2, ensure_ascii=False)

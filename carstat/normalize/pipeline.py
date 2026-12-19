@@ -99,6 +99,12 @@ def detect_schema(rows: list[dict[str, Any]], hint: str | None = None) -> str:
         n = len(keys & set(sch.detect_keys))
         if n > best_n:
             best, best_n = sch.name, n
+    if best_n == 0 and rows:
+        texts = [" | ".join(str(v) for v in r.values() if isinstance(v, str | int | float)) for r in rows[:20]]
+        for sch in schemas:
+            rx = sch.detect_text
+            if rx is not None and sum(bool(rx.search(t)) for t in texts) * 2 >= len(texts):
+                return sch.name
     return best
 
 

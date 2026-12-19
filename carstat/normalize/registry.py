@@ -6,6 +6,7 @@ Core stays domain-agnostic: domain knowledge lives only in the schema modules re
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -42,6 +43,8 @@ class BaseRecord(BaseModel):
     jsonld_types: ClassVar[tuple[str, ...]] = ()
     # Source field names (key_of-normalized) that are distinctive for this schema, for auto-detection
     detect_keys: ClassVar[tuple[str, ...]] = ()
+    # rows with no telling keys (title/url/free text): a pattern most rows' text shows picks the schema
+    detect_text: ClassVar[re.Pattern[str] | None] = None
 
     title: str | None = None
     url: str | None = None

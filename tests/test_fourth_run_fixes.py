@@ -63,14 +63,27 @@ def test_data_call_entries_win_when_they_name_the_words():
     page = [{"title": f"Filter {i}", "url": f"https://shop.example/f/{i}"} for i in range(20)]
     called = [{"title": f"Acme Rocket {i}", "url": f"https://shop.example/i/{i}"} for i in range(8)]
     call = {"url": "https://shop.example/api/search?q=rocket", "method": "GET", "post": None}
-    out = ss.by_content(_res(page, meta={"data_items": called, "data_items_call": call}), ["rocket"])
+    other = [{"title": f"Sale day {i}", "url": f"https://shop.example/d/{i}"} for i in range(40)]
+    lists = [{"items": other, "call": {"url": "https://shop.example/api/calendar"}}, {"items": called, "call": call}]
+    out = ss.by_content(_res(page, meta={"data_lists": lists}), ["rocket"])
     assert out.data["items"] == called
-    assert out.meta["data_call"] == call and "data_items" not in out.meta
+    assert out.meta["data_call"] == call and "data_lists" not in out.meta
+
+
+def test_a_wrong_data_call_is_not_credited_when_the_page_list_wins():
+    raw = _page()
+    calendar = [{"title": f"Sale day {i}", "url": f"https://shop.example/d/{i}"} for i in range(40)]
+    wrong = {"url": "https://shop.example/api/calendar", "method": "GET", "post": None}
+    out = ss.by_content(_res(calendar, raw, meta={"data_call": wrong}), ["rocket"])
+    assert all("Rocket" in i["title"] for i in out.data["items"])
+    assert "data_call" not in out.meta
 
 
 def test_page_list_stays_when_it_already_names_the_words():
     page = [{"title": f"Acme Rocket {i}", "url": f"https://shop.example/i/{i}"} for i in range(5)]
-    out = ss.by_content(_res(page, meta={"data_items": [{"title": "x"}] * 9}), ["rocket"])
+    out = ss.by_content(
+        _res(page, meta={"data_lists": [{"items": [{"title": "x"}] * 9, "call": {"url": "u"}}]}), ["rocket"]
+    )
     assert out.data["items"] == page and "data_call" not in out.meta
 
 

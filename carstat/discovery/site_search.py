@@ -10,7 +10,9 @@ The template found is saved on the profile, so the home page is fetched once per
 
 from __future__ import annotations
 
+import asyncio
 import html
+import itertools
 import json
 import logging
 import re
@@ -295,10 +297,9 @@ def _items_of(res: FetchResult) -> list[Any] | None:
 
 def by_content(res: FetchResult, words: list[str]) -> FetchResult:
     """Keep the page's list that names the words most: the biggest repeated group can be the wrong one
-    (filter options, teasers), and the page's own data call may hold the results its HTML only draws."""
+    (filter options, teasers), and of the page's own data calls only the search answers the words."""
     meta = dict(res.meta)
-    data_items = meta.pop("data_items", None)
-    data_call = meta.pop("data_items_call", None)
+    lists = meta.pop("data_lists", None)
     res = res.model_copy(update={"meta": meta})
     items = _items_of(res)
     if res.status != JobStatus.DONE or items is None or not words:
@@ -308,11 +309,12 @@ def by_content(res: FetchResult, words: list[str]) -> FetchResult:
     def hits(entries: list[Any]) -> int:
         return sum(item_matches(i, want) for i in entries if isinstance(i, dict))
 
-    best, best_hits, call = items, hits(items), None
-    url = str(res.meta.get("final_url") or "")
-    others: list[tuple[list[Any], dict[str, Any] | None]] = []
-    if isinstance(data_items, list):
-        others.append((data_items, data_call if isinstance(data_call, dict) else None))
+    best, best_hits, call = items, hits(items), meta.get("data_call")
+    url = str(meta.get("final_url") or "")
+    others: list[tuple[list[Any], Any]] = []
+    for entry in lists if isinstance(lists, list) else []:
+        if isinstance(entry, dict) and isinstance(entry.get("items"), list):
+            others.append((entry["items"], entry.get("call")))
     if res.raw and url:
         others.extend((g, None) for g in extract_item_groups(res.raw, url))
     for entries, from_call in others:
@@ -322,10 +324,10 @@ def by_content(res: FetchResult, words: list[str]) -> FetchResult:
     if best is items:
         return res
     assert isinstance(res.data, dict)
-    update: dict[str, Any] = {"data": {**res.data, "items": best}}
-    if call:
-        update["meta"] = {**meta, "data_call": call}
-    return res.model_copy(update=update)
+    meta.pop("data_call", None)
+    if isinstance(call, dict):
+        meta["data_call"] = call  # only a list a data call answered names that call
+    return res.model_copy(update={"data": {**res.data, "items": best}, "meta": meta})
 
 
 def apply_filters(res: FetchResult, f: Filters, words: set[str] | None = None) -> tuple[FetchResult, str]:
@@ -413,6 +415,66 @@ def data_call_template(call: dict[str, Any], query: str) -> dict[str, Any]:
                     break
     out["has_query"] = any(PLACEHOLDER in str(out.get(k) or "") for k in ("url", "post"))
     return out
+
+
+LEARN_TIMEOUT_S = 90
+
+
+def example_args(query: str, items: list[Any]) -> list[str]:
+    """Three searches that all have answers: the words asked for, their first word alone, and the commonest
+    pair of title words among the entries found (another real search on the same site)."""
+    words = [w for w in clean_query(query).split() if w]
+    out = [" ".join(words)]
+    if len(words) > 1:
+        out.append(words[0])
+    pairs: dict[str, int] = {}
+    for i in items:
+        title = str(i.get("title") or "") if isinstance(i, dict) else ""
+        toks = _TOKEN.findall(title)
+        for a, b in itertools.pairwise(toks):
+            pair = f"{a} {b}"
+            if pair.lower() not in (o.lower() for o in out) and not a.isdigit():
+                pairs[pair] = pairs.get(pair, 0) + 1
+    out += [p for p, _ in sorted(pairs.items(), key=lambda kv: -kv[1])]
+    seen: list[str] = []
+    for o in out:
+        if o.lower() not in (x.lower() for x in seen):
+            seen.append(o)
+    return seen[:3]
+
+
+async def learn_data_call(
+    router: Router, domain: str, call: dict[str, Any], query: str, items: list[Any]
+) -> str | None:
+    """Hand a site's own search call (captured from its page) to api-anything to learn as an op, with three
+    example searches made up from this one; the next search on the site goes straight to the op."""
+    from carstat.core.models import LearnSpec
+
+    adapter = router.adapters.get(Route.LEARN)
+    url = str(call.get("url") or "")
+    if adapter is None or not call.get("has_query") or PLACEHOLDER not in url or call.get("post"):
+        return None  # learn_site takes an address template: a POST body search stays a browser search
+    examples = example_args(query, items)
+    if len(examples) < 3:
+        return None
+    spec = LearnSpec(
+        trigger=url.replace(PLACEHOLDER, "{q}"),
+        args={"q": examples[0]},
+        args2={"q": examples[1]},
+        args3={"q": examples[2]},
+        op="search",
+        description=f"search {domain} by keywords",
+    )
+    try:
+        r = await asyncio.wait_for(
+            adapter.run(
+                FetchRequest(url=url.replace(PLACEHOLDER, quote_plus(examples[0])), site=domain, learn=spec), None
+            ),
+            LEARN_TIMEOUT_S,
+        )
+    except TimeoutError:
+        return f"api-anything learn of {spec.trigger} timed out"
+    return f"api-anything learn of {spec.trigger} with {examples}: {r.outcome.value} {r.detail or ''}".strip()
 
 
 def _api_listing(res: FetchResult, f: Filters, label: str) -> FetchResult:
@@ -545,6 +607,11 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
     )
     if report.ok and learned and domain:
         await _save(router, domain, **learned)
+        call = learned.get("data_call")
+        if isinstance(call, dict) and not (profile and profile.data_call == call):
+            note = await learn_data_call(router, domain, call, clean_query(req.query or ""), _items_of(res) or [])
+            if note:
+                res = res.model_copy(update={"meta": {**res.meta, "api_learn": note}})
     elif learned:
         log.warning("route not saved: the result failed the checks", extra={"site": domain, **learned})
         res = res.model_copy(update={"meta": {**res.meta, "learned_route": learned}})  # saved if a person approves

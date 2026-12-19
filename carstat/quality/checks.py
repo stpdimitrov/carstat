@@ -78,13 +78,23 @@ def shown_total(raw: bytes | str | None) -> int | None:
     """The result count the page shows for the search, or None when it shows none."""
     if not raw:
         return None
+    found = shown_totals(raw)
+    return found[0] if found else None
+
+
+def shown_totals(raw: bytes | str | None) -> list[int]:
+    """Every result count the page shows, in reading order (a page can show several: a side widget's
+    "3 matches" before the listing's "182 results")."""
+    if not raw:
+        return []
     text = page_text(raw)[:200_000]
+    out: list[int] = []
     for rx in _COUNT:
         for m in rx.finditer(text):
             n = _int(m.group(1))
             if n is not None and not (1900 <= n <= 2100 and m.group(1) == str(n)):  # "2024 cars" is a year
-                return n
-    return None
+                out.append(n)
+    return out
 
 
 def _items(res: FetchResult) -> list[Any] | None:
@@ -147,16 +157,20 @@ def check(
 
     # 2. scraped count vs the count the site shows
     if "count" not in skip:
-        rep.shown_total = shown_total(res.raw)
-        total = rep.shown_total
         done_all = res.meta.get("pages_complete")
         complete = bool(done_all) if done_all is not None else int(res.meta.get("total_pages") or 1) <= 1
+        pages = max(1, len(res.meta.get("pages") or [1]))
+        per_page = -(-len(keep if keep is not None else items) // pages)
+        counts = shown_totals(res.raw)
+        # a count below the matching entries one page shows belongs to something else on the page
+        plausible = [n for n in counts if n >= per_page]
+        rep.shown_total = plausible[0] if plausible else (0 if 0 in counts else None)
+        total = rep.shown_total
         if total is not None:
             if total == 0 and items:
                 rep.ok = False
                 rep.reasons.append(f"the site says 0 results but {len(items)} items were scraped (suggestions?)")
             elif complete:
-                pages = max(1, len(res.meta.get("pages") or [1]))
                 low = total * (1 - count_tolerance) - 2
                 high = total * (1 + count_tolerance) + 3 * pages + 2
                 if rep.scraped < low or rep.scraped > high:
