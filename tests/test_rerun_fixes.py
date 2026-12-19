@@ -88,16 +88,11 @@ async def test_search_page_without_entries_over_http_is_rendered_in_a_browser():
     assert url == "https://lots.example/results?query=acme+550" and Browser.calls >= 1
 
 
-def test_regress_seeds_hold_a_query_placeholder_or_say_why_not():
-    import importlib.util
+def test_regress_script_has_no_hardcoded_search_pages():
     import pathlib
 
-    path = pathlib.Path(__file__).parent.parent / "scripts" / "site_regress.py"
-    spec = importlib.util.spec_from_file_location("site_regress", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    assert set(mod.SEEDS) <= {site for site, _ in mod.CASES}
-    assert "{query}" in mod.SEEDS["willhaben.at"] and "{query}" in mod.SEEDS["copart.com"]
+    src = (pathlib.Path(__file__).parent.parent / "scripts" / "site_regress.py").read_text()
+    assert "SEEDS" not in src and "search_url" not in src  # every site goes through discovery
 
 
 # ---- third run: entries in script data, date-only titles, junk entries over HTTP ---------------------------

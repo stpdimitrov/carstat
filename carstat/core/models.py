@@ -77,6 +77,10 @@ class FetchRequest(BaseModel):
     # ('from 2020 to 2024', 'under 500') and these explicit fields win.
     filters: Filters | None = None
     form: FormPost | None = None  # url is then the form's action
+    # Browser routes: type this into the page's search box and press Enter (learn how a site searches)
+    type_query: str | None = None
+    # Browser routes: keep the JSON answers of the page's own data calls (XHR/fetch) in meta["json_calls"]
+    capture_json: bool = False
     max_route: Route = Route.STEALTH  # caller's ceiling: rungs above it never run for this request
     # Set by the worker pool, never stored: rungs above it escalate to a heavier pool (ESCALATE + next_route).
     pool_max: Route | None = Field(default=None, exclude=True)
