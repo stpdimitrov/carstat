@@ -33,8 +33,9 @@ CF_HINT = re.compile(
 )
 
 
-def _fast_solver_session() -> type:
-    """AsyncStealthySession whose Cloudflare solver returns at once on pages with no challenge markers.
+def _fast_solver_session(idle_ms: int = 5_000) -> type:
+    """AsyncStealthySession whose Cloudflare solver returns at once on pages with no challenge markers, and
+    whose network-idle waits end after `idle_ms`.
 
     Scrapling's solver polls ~5 s for a late Turnstile before giving up, on every page, even after the
     clearance cookie made the challenge go away. The solver runs after network idle, so a page with no
@@ -45,6 +46,13 @@ def _fast_solver_session() -> type:
     from scrapling.fetchers import AsyncStealthySession
 
     class FastSolverSession(AsyncStealthySession):
+        @staticmethod
+        async def _wait_for_networkidle(page: Any, timeout: int | None = None) -> None:
+            try:
+                await page.wait_for_load_state("networkidle", timeout=min(timeout or idle_ms, idle_ms))
+            except Exception:  # never idle: go on with the loaded DOM
+                pass
+
         async def _cloudflare_solver(self, page: Any, _attempts: int = 0) -> None:
             if _attempts == 0 and page.frame(url=cf_frame) is None:
                 html = await ResponseFactory._get_async_page_content(page)
@@ -100,7 +108,7 @@ class BrowserSessions:
         }
         if self.s.proxy:
             kw["proxy"] = self.s.proxy
-        session = _fast_solver_session()(**kw)
+        session = _fast_solver_session(self.s.network_idle_ms)(**kw)
         try:
             await session.start()
         except Exception:

@@ -211,6 +211,7 @@ def landed_on_home(res: FetchResult, requested: str, home: FetchResult | None) -
 
 
 _TOKEN = re.compile(r"[^\W_]+", re.U)  # any script: "мезонет", "straße", "550"
+_LABEL_MAX_WORDS = 6
 _DETAIL_ID = re.compile(r"\d{6,}")  # a long id in the path: one entry, not a listing
 _COUNTED = re.compile(r"\(\s*\d[\d\s.,]*\)\s*$")  # "Lamps (1 250)": a category with its count
 # Cyrillic -> Latin the way sites write it in their paths (/mezonet, /dvustaen, /zhilishta)
@@ -266,7 +267,10 @@ def find_query_links(page: str | bytes, base_url: str, query: str) -> list[tuple
         if is_utility([p for p in u.path.split("/") if p]):  # "sell your acme", a dealer's own page
             continue
         path = unquote(u.path).lower()
-        words = set(_TOKEN.findall(path)) | set(_TOKEN.findall((a.text_content() or "").lower()))
+        label = _TOKEN.findall((a.text_content() or "").lower())
+        # a link's text names a category only when it is a label ("Acme", "Lamps"): a card's text
+        # ("Acme X4 desk lamp ... from £540 a month") names numbers that have nothing to do with the link
+        words = set(_TOKEN.findall(path)) | (set(label) if len(label) <= _LABEL_MAX_WORDS else set())
         hit = {t for t in want if _named(t, words)}
         if not hit:
             continue

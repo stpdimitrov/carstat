@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     # Scrapling
     http_timeout_s: float = 30
     browser_timeout_ms: int = 60_000
+    # longest wait for a page's network to go quiet (sites with ads/analytics/polling never do: the wait used
+    # to run to the page timeout twice per page, ~60 s)
+    network_idle_ms: int = 5_000
     proxy: str | None = None
     headless: bool = True
     # Storage
