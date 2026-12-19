@@ -8,16 +8,18 @@ from carstat.adapters.apianything.client import ApiAnything, ApiAnythingUnavaila
 from carstat.adapters.apianything.matching import candidates
 from carstat.core.models import AdapterResult, FetchRequest, Outcome, Route
 from carstat.core.router.profiles import SiteProfile
+from carstat.extract.api_rows import api_rows, describe
 
 MAX_CANDIDATES = 3
 
 
 def _is_empty(data: Any) -> bool:
+    """No answer, or a list of entries with nothing in it (also one wrapped in an object: {"results": []})."""
     if data is None:
         return True
-    if isinstance(data, dict) and "rows" in data and "columns" in data:
-        return not data["rows"]
-    return isinstance(data, (list, dict, str)) and len(data) == 0
+    if isinstance(data, (list, dict, str)) and len(data) == 0:
+        return True
+    return api_rows(data) == []
 
 
 def _to_result(r: dict[str, Any], site: str, op: str, args: dict[str, Any]) -> AdapterResult:
@@ -25,7 +27,8 @@ def _to_result(r: dict[str, Any], site: str, op: str, args: dict[str, Any]) -> A
     if r.get("ok"):
         data = r.get("data")
         if _is_empty(data):
-            return AdapterResult(outcome=Outcome.EMPTY, detail=f"{site}.{op}: no rows", data=data, meta=meta)
+            shape = "" if data is None else f" ({describe(data)})"
+            return AdapterResult(outcome=Outcome.EMPTY, detail=f"{site}.{op}: no rows{shape}", data=data, meta=meta)
         return AdapterResult(outcome=Outcome.OK, detail=f"{site}.{op} tier={r.get('tier')}", data=data, meta=meta)
     klass = r.get("class")
     detail = f"{site}.{op}: {klass}: {r.get('reason') or ''}".strip()

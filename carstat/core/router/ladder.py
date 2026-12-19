@@ -6,6 +6,7 @@ Rules
 - Each rung runs at most once per request (no loops).
 - A rung that doesn't apply (e.g. no URL for HTML routes) is SKIPPED.
 - STEALTH runs only after a BLOCKED verdict, or when the site profile already says needs_stealth.
+- A 404/410 ends the ladder: the page doesn't exist, a heavier rung would only fetch it again.
 - HTTP NEEDS_JS -> BROWSER. HTTP BLOCKED -> STEALTH (a plain browser rarely beats a wall that already
   fired; Scrapling's browser is fingerprint-hardened either way, stealth adds the Cloudflare solver).
 - Start at the profile's winning route; restart from the cheapest rung when a re-probe is due.
@@ -83,9 +84,10 @@ class Router:
         if start > Route.CATALOG and req.start_route is None:
             phases.append((Route.CATALOG, Route(start - 1)))
         capped: Route | None = None
+        gone = False  # the site answered 404/410: the page doesn't exist, no other rung will change that
 
         for first, last in phases:
-            if winner or capped:
+            if winner or capped or gone:
                 break
             route: Route | None = first
             while route is not None:
@@ -142,6 +144,9 @@ class Router:
                     break
                 if res.outcome == Outcome.EMPTY:
                     saw_empty = True
+                    if res.status_code in (404, 410) and route >= Route.HTTP:
+                        gone = True  # a browser (or stealth) would fetch the same missing page again
+                        break
                 if route == Route.STEALTH:
                     break
                 if res.outcome == Outcome.BLOCKED and route >= Route.HTTP:

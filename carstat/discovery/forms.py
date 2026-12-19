@@ -26,6 +26,7 @@ from lxml import html as lxml_html
 
 from carstat.core.models import FormPost
 from carstat.discovery.query import Filters
+from carstat.discovery.utility import is_utility
 from carstat.extract.items import decode_html
 
 _GUARD = re.compile(r"token|captcha|recaptcha|turnstile|hcaptcha", re.I)
@@ -185,6 +186,8 @@ def search_page_links(page: str | bytes, base_url: str, limit: int = 2) -> list[
         url = urljoin(base_url, (a.get("href") or "").strip()).split("#")[0]
         u = urlsplit(url)
         if u.hostname != host or url in out or url.rstrip("/") == base_url.rstrip("/"):
+            continue
+        if is_utility([p for p in u.path.split("/") if p]):  # a saved-searches or account page holds no search form
             continue
         if _SEARCH_WORDS.search(u.path) or _SEARCH_WORDS.search(a.text_content() or ""):
             out.append(url)
