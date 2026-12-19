@@ -78,11 +78,16 @@ def _skipped(el: Any) -> bool:
     return False
 
 
+_INTERNAL = re.compile(r"(?:^|/)(?:api|graphql|_[^/]*)(?:/|$)", re.I)  # a data endpoint, not a page to open
+
+
 def _links(el: Any) -> list[Any]:
     return [
         a
         for a in el.iter("a")
-        if (a.get("href") or "").strip() and not a.get("href").startswith(("#", "javascript:", "mailto:", "tel:"))
+        if (a.get("href") or "").strip()
+        and not a.get("href").startswith(("#", "javascript:", "mailto:", "tel:"))
+        and not _INTERNAL.search(urlsplit(a.get("href").strip()).path)
     ]
 
 
@@ -207,8 +212,38 @@ def _price_texts(el: Any) -> list[str]:
 _META_ONLY = re.compile(r"^[\d\s.,:/\-\u2013|]+$")  # "15.12.26", "12:40", "3 / 12": a date or counter, not a title
 
 
+def _money_label(t: str) -> bool:
+    """A short text that is a price with its note ("€ 127", "$25,446 Excl. Govt. Charges"), not a name."""
+    return _price_in(t) is not None and len(t.split()) <= 5
+
+
 def _titled(t: str | None) -> bool:
-    return bool(t) and not _META_ONLY.match(t or "")
+    return bool(t) and not _META_ONLY.match(t or "") and not _money_label(t or "")
+
+
+is_title = _titled
+INTERNAL_PATH = _INTERNAL
+
+
+def _fix_titles(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A text most entries share word for word ("Excl. Govt. Charges", "Sponsored") is a label, not each
+    entry's name: those entries take their next candidate text."""
+    counts: dict[str, int] = defaultdict(int)
+    for i in items:
+        if i.get("title"):
+            counts[i["title"]] += 1
+    labels = {t for t, n in counts.items() if n >= 3 and n * 5 >= len(items)}
+    out = []
+    for i in items:
+        alts = i.pop("_alts", [])
+        if i.get("title") in labels or (i.get("title") and not _titled(i["title"])):
+            better = next((a for a in alts if a not in labels and _titled(a)), None)
+            if better:
+                i["title"] = better
+            else:
+                i.pop("title", None)
+        out.append(i)
+    return out
 
 
 def _item(el: Any, base: str) -> dict[str, Any]:
@@ -252,6 +287,10 @@ def _item(el: Any, base: str) -> dict[str, Any]:
         url = main if repeated else links[0].get("href")
     text = _text(el)
     item: dict[str, Any] = {"title": title, "url": urljoin(base, url.strip()) if url else None}
+    alts = [_text(h) for h in el.iter("h1", "h2", "h3", "h4", "h5", "h6")]
+    alts += sorted((_text(x) for x in links), key=len, reverse=True)
+    alts += [i.get("alt") or "" for i in el.iter("img")]
+    item["_alts"] = [a for a in dict.fromkeys(alts) if a and a != title]
     for p in el.iter("p"):
         d = _text(p)
         if d and d != title and len(d) > 3:
@@ -280,7 +319,7 @@ def _item(el: Any, base: str) -> dict[str, Any]:
     if not item.get("url"):
         item.setdefault("id", _entry_id(el))
     item["text"] = text[:500]
-    return {k: v for k, v in item.items() if v not in (None, "")}
+    return {k: v for k, v in item.items() if v not in (None, "", [])}
 
 
 def _table_items(doc: Any, base: str) -> list[dict[str, Any]]:
@@ -341,7 +380,9 @@ def extract_item_groups(page_html: str | bytes, base_url: str, limit: int = 6) -
         if where in seen:
             continue
         seen.add(where)
-        cards = [c for c in (_item(m, base_url) for m in members[:MAX_ITEMS]) if c.get("title") or c.get("url")]
+        cards = [
+            c for c in _fix_titles([_item(m, base_url) for m in members[:MAX_ITEMS]]) if c.get("title") or c.get("url")
+        ]
         cards = _same_site(cards, base_url)
         if len(cards) >= MIN_ITEMS:
             out.append(_links_by_id(cards, page_html, base_url))
@@ -360,7 +401,7 @@ def extract_items(page_html: str | bytes, base_url: str) -> list[dict[str, Any]]
     for bad in doc.xpath("|".join(f"//{t}" for t in _DROP)):
         bad.drop_tree()
     group = _best_group(doc)
-    cards = [_item(m, base_url) for m in group[:MAX_ITEMS]]
+    cards = _fix_titles([_item(m, base_url) for m in group[:MAX_ITEMS]])
     cards = [c for c in cards if c.get("title") or c.get("url")]
     table = _table_items(doc, base_url)
     items = table if len(table) >= len(cards) else cards  # a real table keeps its column names

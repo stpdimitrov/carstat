@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -58,9 +59,14 @@ class _ScraplingBase:
         headers = {str(k): str(v) for k, v in (page.headers or {}).items()}
         data, hits = extract_page(page, _selectors(req, profile))
         d = detect(page.status, body, headers, rendered=self.rendered, expected_hits=hits)
+        outcome, detail = _VERDICT_TO_OUTCOME[d.verdict], d.reason
+        if consent_page(req.url, str(page.url)):
+            # the site sent us to its consent page: a browser accepts it; still there after that, it's a wall
+            outcome = Outcome.BLOCKED if self.rendered else Outcome.NEEDS_JS
+            detail = "consent page"
         return AdapterResult(
-            outcome=_VERDICT_TO_OUTCOME[d.verdict],
-            detail=d.reason,
+            outcome=outcome,
+            detail=detail,
             status_code=page.status,
             final_url=str(page.url),
             content_type=headers.get("content-type") or headers.get("Content-Type"),
@@ -99,6 +105,14 @@ class HttpAdapter(_ScraplingBase):
             retries=1,
             selector_config=self._selector_config(req.url),
         )
+
+
+def consent_page(wanted: str, final: str) -> bool:
+    """The request ended on a consent page (on another host, or a consent path) instead of the page asked."""
+    w, f = urlsplit(wanted), urlsplit(final)
+    if not f.hostname or (f.hostname == w.hostname and f.path == w.path):
+        return False
+    return bool(_CONSENT_URL.search(f"{f.hostname}{f.path}")) and not _CONSENT_URL.search(f"{w.hostname}{w.path}")
 
 
 def landed_elsewhere(wanted: str, final: str) -> bool:
@@ -292,6 +306,58 @@ async def _pick_options(page: Any, query: str) -> bool:
     return True
 
 
+# a cookie/consent dialog (the page's own, a CMP in a frame, or a consent page the site redirects to):
+# accept it as a person would, so the page under it can be read and searched
+_CONSENT_JS = """
+() => {
+  const yes = new RegExp("^(?:accept(?: all| all cookies| cookies)?|allow all(?: cookies)?|agree(?: and close)?|i agree"
+    + "|got it|ok(?:ay)?|souhlasím|souhlasit|přijmout(?: vše)?|prijať(?: všetko)?|súhlasím|alle akzeptieren|akzeptieren"
+    + "|zustimmen|alle zulassen|einverstanden|tout accepter|accepter(?: et fermer| tout)?|j'accepte|aceptar(?: todo)?"
+    + "|acepto|accetta(?: tutto)?|accetto|zgadzam się|akceptuję|akceptuj(?: wszystko)?|akkoord|accepteren"
+    + "|alles accepteren|accepter alle|godkend(?: alle)?|tillad alle|godta alle|acceptera alla|hyväksy kaikki"
+    + "|приемам|съгласен съм|приемам всички|elfogadom|összes elfogadása|принять(?: все)?|прийняти(?: все)?"
+    + "|aceitar(?: tudo)?|kabul et)\\W*$", "i");
+  const els = document.querySelectorAll("button, [role=button], a, input[type=submit], input[type=button]");
+  for (const el of els) {
+    const t = (el.innerText || el.value || el.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ");
+    const r = el.getBoundingClientRect();
+    if (t.length > 40 || r.width < 4 || r.height < 4 || !yes.test(t)) continue;
+    el.click();
+    return true;
+  }
+  return false;
+}
+"""
+_CONSENT_URL = re.compile(r"consent|souhlas|zustimmung|einwilligung|gdpr|cookie|privacy|\bcmp\b|cmp\.", re.I)
+
+
+async def _accept_consent(page: Any) -> bool:
+    """Click the accept button of a consent dialog in the page or any of its frames (one click)."""
+    for frame in list(page.frames):
+        try:
+            if await frame.evaluate(_CONSENT_JS):
+                with contextlib.suppress(Exception):
+                    await page.wait_for_url(lambda u, before=page.url: u != before, timeout=4_000)
+                with contextlib.suppress(Exception):
+                    await page.wait_for_load_state("domcontentloaded", timeout=8_000)
+                await page.wait_for_timeout(500)
+                return True
+        except Exception:  # a frame that went away while we looked
+            continue
+    return False
+
+
+def _with_consent(action: Any | None) -> Any:
+    """page_action: accept a consent dialog first, then the request's own action (typing, a form)."""
+
+    async def act(page: Any) -> None:
+        await _accept_consent(page)
+        if action is not None:
+            await action(page)
+
+    return act
+
+
 def _type_search(query: str) -> Any:
     """page_action: type the query into the page's search box as a person would and press Enter, then wait
     for the results (a new page, or the same app showing them under a new address). A page without a box
@@ -432,6 +498,7 @@ class BrowserAdapter(_ScraplingBase):
             url, kw["page_action"] = req.form.page, _submit_form(req.form)
         elif req.type_query:
             kw["page_action"] = _type_search(req.type_query)
+        kw["page_action"] = _with_consent(kw.get("page_action"))
         sink = _JSON_SINK.get()
         if sink is not None:
             kw["page_setup"] = _record_json(sink)

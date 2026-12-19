@@ -20,7 +20,8 @@ from lxml import html as lxml_html
 
 from carstat.core.models import FetchResult, JobStatus
 from carstat.discovery.query import Filters, item_matches
-from carstat.extract.items import decode_html
+from carstat.discovery.utility import names_all, searched_for
+from carstat.extract.items import INTERNAL_PATH, decode_html, is_title
 
 CHECKS = ("match", "count")
 
@@ -97,6 +98,21 @@ def shown_totals(raw: bytes | str | None) -> list[int]:
     return out
 
 
+def _name_of(i: Any) -> str:
+    """An entry's own name: its title and its link (whole text when it has neither)."""
+    if isinstance(i, dict) and (i.get("title") or i.get("url")):
+        return f"{i.get('title') or ''} {unquote(str(i.get('url') or ''))}".lower()
+    return str(i).lower()
+
+
+def _good_title(i: Any) -> bool:
+    """A page entry (it keeps its card's text) needs a name; data rows name themselves in their own keys."""
+    if not isinstance(i, dict) or ("text" not in i and "title" not in i):
+        return True
+    t = str(i.get("title") or "")
+    return is_title(t) and any(c.isalpha() for c in t)
+
+
 def _items(res: FetchResult) -> list[Any] | None:
     data = res.data if isinstance(res.data, dict) else None
     items = data.get("items") if data else None
@@ -139,9 +155,17 @@ def check(
             left = []
         ranges = Filters(**{**f.model_dump(), "words": []})
 
-        def fits(i: Any) -> bool:  # a word as typed or transliterated (бмв -> bmv), then the ranges
-            text = str(i).lower()
-            return all(w in text or translit(w) in text for w in left) and item_matches(i, ranges)
+        def has(text: str, w: str) -> bool:  # a word as typed, transliterated (бмв -> bmv) or unaccented
+            return w in text or translit(w) in text or names_all(text, [w])
+
+        # an entry names what it is in its title and link; its other text (a "similar ads" strip, the
+        # site's menu, a seller's other cars) can name anything. A word no entry's name uses at all (a make
+        # the site abbreviates: "VW") is not asked of the names.
+        named = [w for w in left if any(has(_name_of(i), w) for i in items)] or left
+
+        def fits(i: Any) -> bool:
+            name, text = _name_of(i), str(i).lower()
+            return all(has(name, w) for w in named) and all(has(text, w) for w in left) and item_matches(i, ranges)
 
         keep = [i for i in items if fits(i)]
         rep.matched = len(keep)
@@ -154,6 +178,24 @@ def check(
             )
         elif len(keep) < len(items):
             rep.notes.append(f"dropped {len(items) - len(keep)} items that don't match {f.describe()}")
+
+    # 1b. the entries are named and lead to pages, and the site searched for the words asked
+    if f is not None and f.words and "match" not in skip:
+        asked = searched_for(str(res.meta.get("browsed_url") or res.meta.get("final_url") or ""))
+        if asked is not None and not names_all(asked, list(f.words)):
+            rep.ok = False
+            rep.reasons.append(f"the site searched for '{asked}', not '{' '.join(f.words)}'")
+    if items and "match" not in skip and not str(res.meta.get("route_key") or "").startswith("api:"):
+        unnamed = sum(not _good_title(i) for i in items)
+        if unnamed * 2 > len(items):
+            rep.ok = False
+            rep.reasons.append(f"{unnamed} of {len(items)} entries have no name (a price or label as title)")
+        internal = sum(
+            bool(INTERNAL_PATH.search(urlsplit(str(i.get("url") or "")).path)) for i in items if isinstance(i, dict)
+        )
+        if internal * 2 > len(items):
+            rep.ok = False
+            rep.reasons.append(f"{internal} of {len(items)} entry links are data endpoints, not pages")
 
     # 2. scraped count vs the count the site shows
     if "count" not in skip:

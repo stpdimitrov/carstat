@@ -21,7 +21,12 @@ class Detection:
     reason: str
 
 
-BLOCK_STATUSES = {401: "401 unauthorized", 403: "403 forbidden", 429: "429 rate limited"}
+BLOCK_STATUSES = {
+    401: "401 unauthorized",
+    403: "403 forbidden",
+    406: "406 not acceptable (request filter)",
+    429: "429 rate limited",
+}
 
 # Strong markers: a page carrying these IS a challenge/block page.
 _CHALLENGE_MARKERS: list[tuple[str, str]] = [

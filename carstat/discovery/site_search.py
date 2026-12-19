@@ -28,7 +28,7 @@ from carstat.core.router import Router
 from carstat.discovery.forms import best_fill, read_forms, search_page_links
 from carstat.discovery.pagination import json_total, paginate
 from carstat.discovery.query import Filters, item_matches, merge, parse
-from carstat.discovery.utility import is_utility
+from carstat.discovery.utility import is_utility, names_all, searched_for
 from carstat.extract.api_rows import api_rows, describe
 from carstat.extract.items import decode_html, extract_item_groups, extract_items
 
@@ -272,6 +272,9 @@ def find_query_links(page: str | bytes, base_url: str, query: str) -> list[tuple
             continue
         if is_utility([p for p in u.path.split("/") if p]):  # "sell your acme", a dealer's own page
             continue
+        text_q = searched_for(url)
+        if text_q is not None and not names_all(text_q, sorted(want)):
+            continue  # a search for other words ("acme 4x4" for "fiat acme") is another search
         path = unquote(u.path).lower()
         label = _TOKEN.findall((a.text_content() or "").lower())
         # a link's text names a category only when it is a label ("Acme", "Lamps"): a card's text
