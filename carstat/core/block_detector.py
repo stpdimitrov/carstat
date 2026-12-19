@@ -34,6 +34,7 @@ _CHALLENGE_MARKERS: list[tuple[str, str]] = [
     (r"px-captcha|human verification challenge", "perimeterx"),
     (r"geo\.captcha-delivery\.com|ct\.captcha-delivery\.com", "datadome"),
     (r"verify you are (?:a )?human|unusual traffic from your computer", "human check"),
+    (r"ups,? bist du ein mensch|bist du ein mensch\s*\?|zugriff verweigert", "human check"),
     (r"errors\.edgesuite\.net|access denied.{0,200}reference\s*#", "akamai block"),
 ]
 # Weak markers: legit pages include these too (login captchas, vendor scripts, a page that merely
@@ -67,6 +68,8 @@ _JS_SHELL_MARKERS = re.compile(
 _SPA_ROOT = re.compile(r'<div[^>]+id=["\'](?:root|app|__next|__nuxt|svelte)["\'][^>]*>\s*</div>', re.I)
 _TAGS = re.compile(r"<script\b.*?</script>|<style\b.*?</style>|<[^>]+>", re.I | re.S)
 _WS = re.compile(r"\s+")
+_LINK = re.compile(r"<a\s[^>]*href=", re.I)
+BLOCK_PAGE_MAX_LINKS = 10  # a site's real page links to dozens of places; a wall page to a handful
 
 MIN_TEXT_CHARS = 200
 NOT_FOUND_REASON = "not found (404/410): check the URL"
@@ -101,6 +104,11 @@ def detect(
     # redirect), while its DOM is what the page shows now. So for rendered pages a rich DOM with no
     # challenge markers wins over stale status/headers.
     rich_rendered = rendered and text_len >= RENDERED_TRUST_CHARS
+    stale_cf = h.get("cf-mitigated") == "challenge"  # Cloudflare's challenge hop: its 403 can outlive the solve
+    if rich_rendered and status in BLOCK_STATUSES and not stale_cf and len(_LINK.findall(html)) < BLOCK_PAGE_MAX_LINKS:
+        # a wordy wall page (Akamai/DataDome: "why was I blocked", a support id) answering 401/403/429 with
+        # almost no links is the wall itself, not a solved page
+        rich_rendered = False
     # cf-mitigated rides on the challenge response. In a browser, once the challenge is solved the page's
     # own status follows while the header can stay from the earlier hop. A challenge never answers
     # 404/410, so a rendered 404/410 with no challenge markers (checked above) means: solved, page missing.

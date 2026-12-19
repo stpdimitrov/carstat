@@ -211,6 +211,7 @@ def landed_on_home(res: FetchResult, requested: str, home: FetchResult | None) -
 
 
 _TOKEN = re.compile(r"[^\W_]+", re.U)  # any script: "мезонет", "straße", "550"
+_LABEL_MAX_WORDS = 6
 _DETAIL_ID = re.compile(r"\d{6,}")  # a long id in the path: one entry, not a listing
 _COUNTED = re.compile(r"\(\s*\d[\d\s.,]*\)\s*$")  # "Lamps (1 250)": a category with its count
 # Cyrillic -> Latin the way sites write it in their paths (/mezonet, /dvustaen, /zhilishta)
@@ -266,7 +267,10 @@ def find_query_links(page: str | bytes, base_url: str, query: str) -> list[tuple
         if is_utility([p for p in u.path.split("/") if p]):  # "sell your acme", a dealer's own page
             continue
         path = unquote(u.path).lower()
-        words = set(_TOKEN.findall(path)) | set(_TOKEN.findall((a.text_content() or "").lower()))
+        label = _TOKEN.findall((a.text_content() or "").lower())
+        # a link's text names a category only when it is a label ("Acme", "Lamps"): a card's text
+        # ("Acme X4 desk lamp ... from £540 a month") names numbers that have nothing to do with the link
+        words = set(_TOKEN.findall(path)) | (set(label) if len(label) <= _LABEL_MAX_WORDS else set())
         hit = {t for t in want if _named(t, words)}
         if not hit:
             continue
@@ -566,6 +570,23 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         res = await router.fetch(page_req.model_copy(update={"url": url}))
         if res.status == JobStatus.ESCALATE:
             return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+        if (
+            res.status == JobStatus.DONE
+            and not _items_of(res)
+            and res.route == Route.HTTP
+            and req.max_route >= Route.BROWSER
+            and Route.BROWSER in router.adapters
+        ):
+            # a results page whose entries the page's script loads (a JS app around a text-heavy shell): the
+            # HTML route saw text but no entries, a browser renders them
+            rendered = await router.fetch(page_req.model_copy(update={"url": url, "start_route": Route.BROWSER}))
+            if rendered.status == JobStatus.ESCALATE:
+                return rendered.model_copy(update={"attempts": attempts + list(res.attempts + rendered.attempts)}), None
+            if rendered.status == JobStatus.DONE and _items_of(rendered):
+                attempts.extend(res.attempts)
+                res = rendered
+            else:
+                attempts.extend(rendered.attempts)
         if res.status == JobStatus.DONE and not landed_on_home(res, url, home):
             route["route_key"] = f"search_url:{template}"
             return await finish(res, url, url, set(f.words))
