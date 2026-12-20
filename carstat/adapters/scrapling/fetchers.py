@@ -57,7 +57,13 @@ class _ScraplingBase:
             return AdapterResult(outcome=Outcome.FAILED, detail=f"{type(e).__name__}: {e}"[:500])
         body: bytes = page.body or b""
         headers = {str(k): str(v) for k, v in (page.headers or {}).items()}
-        data, hits = extract_page(page, _selectors(req, profile))
+        selectors = _selectors(req, profile)
+        v2 = self.s.extract_engine == "v2" and not selectors
+        data, hits = extract_page(page, selectors, find_items=not v2)
+        if v2 and body:
+            data, meta = await _extract_v2(data, body, str(page.url or req.url), profile)
+        else:
+            meta = {}
         d = detect(page.status, body, headers, rendered=self.rendered, expected_hits=hits)
         outcome, detail = _VERDICT_TO_OUTCOME[d.verdict], d.reason
         if consent_page(req.url, str(page.url)):
@@ -72,7 +78,26 @@ class _ScraplingBase:
             content_type=headers.get("content-type") or headers.get("Content-Type"),
             raw=body,
             data=data,
+            meta=meta,
         )
+
+
+async def _extract_v2(
+    data: dict[str, Any], body: bytes, url: str, profile: SiteProfile | None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extraction engine v2 (carstat.extract.v2): items, other valid lists, and how they were found."""
+    from carstat.extract import v2
+
+    got = await v2.extract(body, url, profile, json_calls=_JSON_SINK.get())
+    data = {**data, "extract": got["extract"]}
+    if got["items"]:
+        data["items"] = got["items"]
+    meta: dict[str, Any] = {"extract": got["extract"]}
+    if got["lists"]:
+        meta["data_lists"] = [{"items": x} for x in got["lists"]]
+    if got.get("data_call"):
+        meta["data_call"] = got["data_call"]
+    return data, meta
 
 
 class HttpAdapter(_ScraplingBase):
@@ -429,8 +454,8 @@ def _prefer_data_calls(res: AdapterResult, calls: list[dict[str, Any]], url: str
     """Entries the page loaded through its own data calls, when they hold far more than its HTML shows
     (results rendered by script, a "load more" list). The call that answered is kept in meta["data_call"]
     (url, method, body): the site's own search API, for the site profile."""
-    if res.outcome != Outcome.OK or not calls:
-        return res
+    if res.outcome != Outcome.OK or not calls or isinstance((res.data or {}).get("extract"), dict):
+        return res  # v2 already weighed the data calls with every other source
     from carstat.extract.embedded import json_items
 
     data = res.data if isinstance(res.data, dict) else {}

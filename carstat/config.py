@@ -30,6 +30,16 @@ class Settings(BaseSettings):
     store_raw_bodies: bool = True
     # Normalizer
     llm_extraction: bool = False  # pluggable LLM extractor, off by default
+    # Listing extraction engine: v1 = rule-based card guessing (carstat.extract.items); v2 = structured data
+    # first, then a cached per-site recipe, then Claude (carstat.extract.v2, docs/extraction-v2.md)
+    extract_engine: str = "v1"
+    extract_llm: bool = True  # v2 only: let Claude read a page no structured source or recipe covers
+    llm_model: str = "claude-haiku-5-5"
+    llm_effort: str = "low"
+    llm_max_page_chars: int = 60_000  # compacted page sent to the model (~15k tokens)
+    llm_calls_per_site: int = 6  # per process: extraction + navigation calls on one site
+    llm_price_in_per_mtok: float = 0.10  # for the cost report only (Haiku 5.5 list price)
+    llm_price_out_per_mtok: float = 0.50
     # Extra schema/site-mapping plugin modules, comma-separated (read by normalize.registry at load)
     plugins: str = ""
     # Queue / workers (Redis + arq)

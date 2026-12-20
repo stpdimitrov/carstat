@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urljo
 from lxml import etree
 from lxml import html as lxml_html
 
+from carstat.config import get_settings
 from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Outcome, Route
 from carstat.core.router import Router
 from carstat.discovery.forms import best_fill, read_forms, search_page_links
@@ -318,7 +319,8 @@ def by_content(res: FetchResult, words: list[str]) -> FetchResult:
     for entry in lists if isinstance(lists, list) else []:
         if isinstance(entry, dict) and isinstance(entry.get("items"), list):
             others.append((entry["items"], entry.get("call")))
-    if res.raw and url:
+    v2 = isinstance(res.data, dict) and isinstance(res.data.get("extract"), dict)
+    if res.raw and url and not v2:  # v2 put its other validated lists in data_lists already
         others.extend((g, None) for g in extract_item_groups(res.raw, url))
     for entries, from_call in others:
         n = hits(entries)
@@ -922,6 +924,31 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
         # -- 5. the site's search box, typed into in a browser (a box the page's script builds or submits)
         if got := await via_box(str(h.meta.get("final_url") or f"https://{domain}/")):
             return got
+        # -- 6. extraction v2: ask the model which address lists the words (one call), keep what works
+        if get_settings().extract_engine == "v2":
+            from carstat.extract.v2.navigate import listing_urls
+
+            home_url = str(h.meta.get("final_url") or f"https://{domain}/")
+            urls, model_tpl, how = await listing_urls(h.raw, home_url, words)
+            tries: list[tuple[str, str | None]] = [(apply(model_tpl, words), model_tpl)] if model_tpl else []
+            tries += [(u, None) for u in urls]
+            for cand, from_tpl in tries:
+                res = await fetch_page(page_req.model_copy(update={"url": cand}))
+                if res.status == JobStatus.ESCALATE:
+                    return res.model_copy(update={"attempts": attempts + list(res.attempts)}), None
+                items = _items_of(res) or []
+                if _listing(res, cand, home, 1) and any(item_matches(i, Filters(words=f.words)) for i in items):
+                    final = str(res.meta.get("final_url") or cand)
+                    learned_tpl = from_tpl or template_from(final, words)
+                    if learned_tpl:
+                        learned.update(search_url=learned_tpl, search_url_unusable=False)
+                        route["route_key"] = f"search_url:{learned_tpl}"
+                    else:
+                        route |= {"route_key": "browse", "browsed_url": final}
+                    return await finish(res, final, f"the model named {cand}", set(f.words))
+                attempts.extend(res.attempts)
+            if tries or how != "model off":
+                notes.append(f"the model's addresses gave no listing ({how if isinstance(how, str) else len(tries)})")
         notes.append(f"no link on https://{domain}/ names {' '.join(_tokens(words))}")
     elif h.status != JobStatus.DONE:
         notes.append(f"home page of {domain} could not be fetched ({h.status.value})")

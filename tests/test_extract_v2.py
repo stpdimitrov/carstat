@@ -1,0 +1,381 @@
+"""Extraction engine v2: structured sources, the validation gate, Claude's recipe (faked), navigation.
+
+The pages below reproduce the failure classes of the holdout run (no site's real markup): entries without
+links whose addresses sit in the page's script data, prices and logo texts as titles, links to modals on a
+CDN and to help pages.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from carstat.core.router.profiles import SiteProfile
+from carstat.extract import v2
+from carstat.extract.items import extract_items
+from carstat.extract.v2 import llm as llm_mod
+from carstat.extract.v2.compact import compact
+from carstat.extract.v2.llm import Entry, ListingRead, Pair, Picked, RecipeOut, Selector
+from carstat.extract.v2.navigate import listing_urls, site_map
+from carstat.extract.v2.structured import candidates
+from carstat.extract.v2.validate import judge
+
+BASE = "https://www.example-cars.test/search?q=fiat+panda"
+
+
+def page(body: str, head: str = "") -> str:
+    return f"<html><head>{head}</head><body>{body}</body></html>"
+
+
+class FakeLLM:
+    def __init__(self, read: ListingRead | None = None, picked: Picked | None = None) -> None:
+        self.read, self.picked = read, picked
+        self.reads = 0
+        self.seen: list[str] = []
+
+    async def read_listing(self, page: str, base_url: str) -> tuple[ListingRead, int, int]:
+        self.reads += 1
+        self.seen.append(page)
+        assert self.read is not None
+        return self.read, 12_000, 1_500
+
+    async def pick_listing(self, links: str, site: str, words: str) -> tuple[Picked, int, int]:
+        self.seen.append(links)
+        assert self.picked is not None
+        return self.picked, 3_000, 100
+
+
+@pytest.fixture(autouse=True)
+def _llm_state(monkeypatch: pytest.MonkeyPatch) -> Any:
+    llm_mod.USAGE.clear()
+    llm_mod.set_llm(None)
+    monkeypatch.setenv("CARSTAT_EXTRACT_LLM", "false")  # each test that wants the model turns it on
+    yield
+    llm_mod.set_llm(None)
+    llm_mod.USAGE.clear()
+
+
+def use(monkeypatch: pytest.MonkeyPatch, fake: FakeLLM) -> None:
+    monkeypatch.setenv("CARSTAT_EXTRACT_LLM", "true")
+    llm_mod.set_llm(fake)
+
+
+# -- structured sources ---------------------------------------------------------------------------------------
+
+CARDS_NO_LINKS = "".join(
+    f'<div class="card"><h2>Fiat Panda 1.2 Lounge {n}</h2><p class="price">{5000 + n} €</p><span>Torino</span></div>'
+    for n in range(6)
+)
+NEXT = {
+    "props": {
+        "pageProps": {
+            "items": [
+                {
+                    "subject": f"Fiat Panda 1.2 Lounge {n}",
+                    "urls": {"default": f"https://www.example-cars.test/auto/fiat-panda-lounge-{n}.htm"},
+                    "geo": {"town": "Torino"},
+                    "features": {"price": f"{5000 + n} €", "year": "2015"},
+                    "images": [{"url": f"https://img.example-cars.test/{n}.jpg"}],
+                }
+                for n in range(6)
+            ]
+        }
+    }
+}
+
+
+def test_next_data_gives_the_links_the_cards_lack() -> None:
+    html = page(CARDS_NO_LINKS + f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(NEXT)}</script>')
+    # v1: no entry links to its own page (the page opens entries by script)
+    assert not any("/auto/" in str(i.get("url")) for i in extract_items(html, BASE))
+    got = v2.extract_sync(html, BASE)
+    assert got["extract"]["source"] == "script#__NEXT_DATA__"
+    assert [i["url"] for i in got["items"]][:2] == [
+        "https://www.example-cars.test/auto/fiat-panda-lounge-0.htm",
+        "https://www.example-cars.test/auto/fiat-panda-lounge-1.htm",
+    ]
+    assert got["items"][0]["title"] == "Fiat Panda 1.2 Lounge 0"
+    assert got["items"][0]["price"] == "5000 €"
+
+
+def test_json_ld_item_list_of_cars() -> None:
+    ld = {
+        "@context": "https://schema.org",
+        "@type": "ItemList",
+        "itemListElement": [
+            {
+                "@type": "ListItem",
+                "position": n,
+                "item": {
+                    "@type": "Car",
+                    "brand": {"@type": "Brand", "name": "Fiat"},
+                    "model": "Panda",
+                    "name": f"Fiat Panda Cross {n}",
+                    "url": f"/annonce/{n}",
+                    "vehicleModelDate": "2019",
+                    "mileageFromOdometer": {"@type": "QuantitativeValue", "value": 40000 + n},
+                    "offers": {"@type": "Offer", "price": 9000 + n, "priceCurrency": "EUR"},
+                },
+            }
+            for n in range(5)
+        ],
+    }
+    html = page("<p>results</p>", f'<script type="application/ld+json">{json.dumps(ld)}</script>')
+    got = v2.extract_sync(html, BASE)
+    assert got["extract"]["source"] == "json-ld"
+    first = got["items"][0]
+    assert first["url"] == "https://www.example-cars.test/annonce/0"
+    # the page's own field names stay for the normalizer's schemas (vehicleModelDate, mileageFromOdometer)
+    assert (first["vehiclemodeldate"], first["mileagefromodometer"], first["price"]) == ("2019", 40000, 9000)
+    assert first["brand"] == "Fiat"
+
+
+def test_inline_state_assignment() -> None:
+    state = {
+        "search": {
+            "total": 812,
+            "ads": [
+                {
+                    "id": 1000 + n,
+                    "make": "Fiat",
+                    "model": "Panda",
+                    "version": "1.0 Hybrid",
+                    "detailUrl": f"/cars/fiat/panda/{1000 + n}",
+                    "price": {"amount": 11000 + n, "currency": "EUR"},
+                    "year": 2021,
+                }
+                for n in range(4)
+            ],
+        },
+        "filler": "x" * 2000,
+    }
+    html = page(f"<script>window.__INITIAL_STATE__ = {json.dumps(state)};</script><div>app</div>")
+    got = v2.extract_sync(html, BASE)
+    assert got["extract"]["source"].startswith("inline window.__INITIAL_STATE__")
+    assert got["items"][0]["title"] == "Fiat Panda 1.0 Hybrid"
+    assert got["items"][0]["url"] == "https://www.example-cars.test/cars/fiat/panda/1000"
+
+
+def test_next_flight_data() -> None:
+    rows = [{"name": f"Fiat Panda {n}", "href": f"/v/fiat-panda-{n}", "price": 7000 + n, "km": 9} for n in range(4)]
+    payload = '0:["$","div",null,{}]\n' + f"5:{json.dumps({'listings': rows})}\n"
+    html = page(f"<script>self.__next_f.push({json.dumps([1, payload])})</script>")
+    found = dict(candidates(html, BASE))
+    assert next(i["url"] for i in found["next flight"]) == "https://www.example-cars.test/v/fiat-panda-0"
+
+
+# -- the validation gate ----------------------------------------------------------------------------------------
+
+
+def test_validation_names_the_holdout_faults() -> None:
+    items = [
+        {"title": "$25,446 Excl. Govt. Charges", "url": "https://www.example-cars.test/cars/details/1"},
+        {"title": "Forhandlerlogo", "url": "https://www.example-cars.test/brugt/bil/1"},
+        {"title": "Forhandlerlogo", "url": "https://www.example-cars.test/brugt/bil/2"},
+        {"title": "Forhandlerlogo", "url": "https://www.example-cars.test/brugt/bil/3"},
+        {
+            "title": "Toyota Corolla Ascent",
+            "url": "https://resource.cdn-static.test/price-indicator/info-modal-v6.html",
+        },
+        {"title": "Toyota Corolla SX", "url": "https://www.example-cars.test/help/verified-badge"},
+        {"title": "Toyota Corolla Hybrid", "url": None},
+        {"title": "Toyota Corolla ZR", "url": "https://www.example-cars.test/cars/details/9"},
+    ]
+    v = judge("html#0", items, "https://www.example-cars.test/cars/toyota/corolla/")
+    assert v.reasons == {"no name": 1, "label as name": 3, "link off site": 1, "link not an entry": 1, "no link": 1}
+    assert [i["title"] for i in v.items] == ["Toyota Corolla ZR"]
+    assert not v.ok
+
+
+# -- Claude: read once, recipe kept, later pages without it -------------------------------------------------------
+
+CARSALES_LIKE = page(
+    '<div class="results">'
+    + "".join(
+        f'<div class="listing-item">'
+        f'<a class="photo" href="/cars/details/2022-toyota-corolla-{n}/OAG-{n}/"><img src="/p/{n}.jpg" alt=""></a>'
+        f'<div class="card-body"><span class="title" data-webm-clickvalue="sv-title">2022 Toyota Corolla Ascent {n}'
+        f'</span><a class="price" href="https://resource.cdn-static.test/price-indicator/info-modal-v6.html">'
+        f"<span>${20 + n},446</span> <span>Excl. Govt. Charges</span></a>"
+        f'<a class="price" href="https://resource.cdn-static.test/price-indicator/info-modal-v6.html">?</a>'
+        f'<span class="odometer">{30000 + n} km</span></div></div>'
+        for n in range(8)
+    )
+    + "</div>"
+)
+URL = "https://www.example-cars.test/cars/toyota/corolla/"
+
+
+def corolla_read(n: int = 8, recipe: bool = True) -> ListingRead:
+    return ListingRead(
+        is_listing=True,
+        entries=[
+            Entry(
+                title=f"2022 Toyota Corolla Ascent {k}",
+                url=f"/cars/details/2022-toyota-corolla-{k}/OAG-{k}/",
+                price=f"${20 + k},446",
+                fields=[Pair(name="Odometer", value=f"{30000 + k} km")],
+            )
+            for k in range(n)
+        ]
+        + [Entry(title="Lease a Corolla from $127/week", url="/lease/corolla", kind="ad")],
+        recipe=RecipeOut(
+            card="div.listing-item",
+            title="span.title",
+            url="a.photo",
+            price="a.price",
+            fields=[Selector(name="Odometer", css=".odometer")],
+        )
+        if recipe
+        else None,
+    )
+
+
+async def test_model_reads_a_page_no_rule_could_and_its_recipe_is_reused(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeLLM(corolla_read())
+    use(monkeypatch, fake)
+    profile = SiteProfile(domain="example-cars.test")
+    got = await v2.extract(CARSALES_LIKE, URL, profile)
+    assert fake.reads == 1
+    assert len(got["items"]) == 8
+    assert got["items"][0]["title"] == "2022 Toyota Corolla Ascent 0"
+    assert got["items"][0]["url"] == "https://www.example-cars.test/cars/details/2022-toyota-corolla-0/OAG-0/"
+    assert got["items"][0]["odometer"] == "30000 km"
+    assert got["extract"]["recipe"]["saved"] is True
+    assert profile.extract_recipes[0]["card"] == "div.listing-item"
+    assert llm_mod.USAGE["example-cars.test"].as_dict()["calls"] == 1
+    # page 2 of the same layout: the stored recipe answers, no model call
+    page2 = CARSALES_LIKE.replace("Ascent", "SX")
+    again = await v2.extract(page2, URL + "?p=2", profile)
+    assert fake.reads == 1
+    assert again["extract"]["source"] == "recipe#0"
+    assert again["items"][3]["title"] == "2022 Toyota Corolla SX 3"
+
+
+async def test_model_entries_are_used_when_its_recipe_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    read = corolla_read()
+    assert read.recipe is not None
+    read.recipe.card = "div.nothing-matches"
+    use(monkeypatch, FakeLLM(read))
+    profile = SiteProfile(domain="example-cars.test")
+    got = await v2.extract(CARSALES_LIKE, URL, profile)
+    assert got["extract"]["source"] == "llm"
+    assert len(got["items"]) == 8  # the lease ad (kind=ad) is not an entry
+    assert profile.extract_recipes == []
+
+
+async def test_no_model_call_when_structured_data_is_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeLLM(corolla_read())
+    use(monkeypatch, fake)
+    html = page(CARDS_NO_LINKS + f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(NEXT)}</script>')
+    got = await v2.extract(html, BASE)
+    assert fake.reads == 0 and got["extract"]["source"] == "script#__NEXT_DATA__"
+
+
+async def test_calls_per_site_are_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CARSTAT_LLM_CALLS_PER_SITE", "2")
+    read = corolla_read()
+    assert read.recipe is not None
+    read.recipe.card = "div.nothing-matches"  # never learns: every page would ask
+    fake = FakeLLM(read)
+    use(monkeypatch, fake)
+    for _ in range(4):
+        await v2.extract(CARSALES_LIKE, URL)
+    assert fake.reads == 2
+
+
+async def test_without_the_model_a_page_of_bad_entries_gives_none() -> None:
+    v1 = extract_items(CARSALES_LIKE, URL)  # what the rules made of it: prices or nothing as names, modal links
+    assert all("info-modal" in str(i.get("url")) or "Corolla" not in str(i.get("title")) for i in v1)
+    got = await v2.extract(CARSALES_LIKE, URL)
+    assert got["items"] == []  # held for a person rather than stored as prices with modal links
+    assert got["extract"]["llm"] == "off"
+
+
+def test_compact_page_keeps_selectors_and_drops_scripts() -> None:
+    html = page('<nav><a href="/x">menu</a></nav><script>var x=1</script>' + CARSALES_LIKE)
+    text = compact(html)
+    assert 'class="listing-item"' in text and 'href="/cars/details/2022-toyota-corolla-0/OAG-0/"' in text
+    assert "2022 Toyota Corolla Ascent 0" in text
+    assert "var x" not in text and "menu" not in text
+
+
+# -- navigation -----------------------------------------------------------------------------------------------
+
+
+async def test_model_names_the_listing_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    home = page(
+        '<a href="/buscador-gasolineras/">Gasolineras</a><a href="/segunda-mano/">Coches de segunda mano</a>'
+        '<a href="https://other.test/x">ext</a>'
+        '<form action="/search" method="get"><input name="MakeIds"><input type="hidden" name="t"></form>'
+    )
+    links = site_map(home, "https://www.example-cars.test/")
+    assert "Coches de segunda mano -> https://www.example-cars.test/segunda-mano/" in links
+    assert "other.test" not in links and "fields: MakeIds" in links
+    fake = FakeLLM(
+        picked=Picked(urls=["/seat/leon/segunda-mano/", "https://other.test/x"], template="/segunda-mano/?q={query}")
+    )
+    use(monkeypatch, fake)
+    urls, tpl, how = await listing_urls(home, "https://www.example-cars.test/", "seat leon")
+    assert urls == ["https://www.example-cars.test/seat/leon/segunda-mano/"]
+    assert tpl == "https://www.example-cars.test/segunda-mano/?q={query}"
+    assert how == {"input_tokens": 3000, "output_tokens": 100}
+
+
+# -- through site search: the model names the listing no rule found ------------------------------------------
+
+
+async def test_site_search_asks_the_model_when_no_link_names_the_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    from carstat.core.models import AdapterResult, FetchRequest, JobStatus, Outcome, Route
+    from carstat.core.router import MemoryProfileStore, Router
+    from carstat.discovery import site_search as ss
+
+    monkeypatch.setenv("CARSTAT_EXTRACT_ENGINE", "v2")
+    ld = {
+        "@type": "ItemList",
+        "itemListElement": [
+            {"@type": "Product", "name": f"Blue lamp model {n}", "url": f"/p/blue-lamp-{n}", "offers": {"price": n}}
+            for n in range(1, 5)
+        ],
+    }
+    listing = page("<p>lamps</p>", f'<script type="application/ld+json">{json.dumps(ld)}</script>')
+    pages = {
+        "https://shop.example/": page('<a href="/stores/">Our stores</a><a href="/c/lighting-2/">Lighting</a>'),
+        "https://shop.example/find?text=blue+lamp": listing,
+    }
+
+    class Site:
+        route = Route.HTTP
+
+        def skip_reason(self, req: Any, profile: Any) -> str | None:
+            return None if req.url else "needs a URL"
+
+        async def run(self, req: Any, profile: Any) -> AdapterResult:
+            body = pages.get(req.url)
+            if body is None:
+                return AdapterResult(outcome=Outcome.EMPTY, detail="not found", status_code=404, raw=b"nope")
+            got = await v2.extract(body, req.url, profile)
+            data = {"items": got["items"], "extract": got["extract"]}
+            return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=req.url)
+
+    class Catalog:
+        route = Route.CATALOG
+
+        def skip_reason(self, req: Any, profile: Any) -> str | None:
+            return None if req.query else "no query"
+
+        async def run(self, req: Any, profile: Any) -> AdapterResult:
+            return AdapterResult(outcome=Outcome.SKIPPED, detail="no callable op in catalog")
+
+    fake = FakeLLM(picked=Picked(urls=["/c/lighting-2/"], template="/find?text={query}"))
+    use(monkeypatch, fake)
+    store = MemoryProfileStore()
+    r = Router([Catalog(), Site()], store)
+    res, url = await ss.fetch(r, FetchRequest(site="shop.example", query="blue lamp"))
+    assert res.status in (JobStatus.DONE, JobStatus.NEEDS_REVIEW), res.meta.get("site_search")
+    assert url == "https://shop.example/find?text=blue+lamp"
+    assert "the model named https://shop.example/find?text=blue+lamp" in res.meta["site_search"]
+    assert len(res.data["items"]) == 4
+    assert "Our stores" in fake.seen[0]  # the model saw the site's links

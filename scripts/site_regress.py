@@ -6,6 +6,10 @@
     uv run python scripts/site_regress.py --pages 3 --out /tmp/regress.json
     uv run python scripts/site_regress.py --dump /tmp/regress-pages   # last page of every case that isn't ok
     uv run python scripts/site_regress.py --set holdout      # only sites the code was never tuned on
+    uv run python scripts/site_regress.py --set holdout --engine v2 --save /tmp/pages   # extraction v2 + Claude
+        (v2 needs `uv sync --extra llm` and `ant auth login` or ANTHROPIC_API_KEY; without them it runs
+        structured data + recipes only). --save keeps the last page of every case for
+        scripts/extract_compare.py, which scores v1 against v2 on those pages without the network.
 
 Each case runs the same code as a job (site search -> pages -> filters) without Postgres; learned site recipes
 go to a fresh CARSTAT_HOME unless --keep-profiles. Verdicts:
@@ -125,6 +129,9 @@ def judge(res: Any, query: str) -> dict[str, Any]:
     row["pagination"] = res.meta.get("pagination")
     row["urls"] = [i.get("url") for i in items if isinstance(i, dict)][:50]
     row["route"] = res.route.label if res.route else None
+    ext = data.get("extract") if isinstance(data.get("extract"), dict) else None
+    if ext:
+        row["extract"] = ext.get("source")
     row["last_attempts"] = [f"{a.route.label}:{a.outcome.value} {a.detail[:80]}" for a in res.attempts[-3:]]
     return row
 
@@ -135,10 +142,12 @@ async def run(
     pages: int,
     timeout: int,
     dump: str | None = None,
+    save: str | None = None,
 ) -> list[dict[str, Any]]:
     from carstat.app import build_app
     from carstat.core.models import FetchRequest, Route
     from carstat.discovery import site_search
+    from carstat.extract.v2.llm import USAGE
 
     out = []
     async with build_app(use_db=False) as app:
@@ -153,11 +162,21 @@ async def run(
                     os.makedirs(dump, exist_ok=True)
                     with open(os.path.join(dump, f"{site}.html"), "wb") as fh:
                         fh.write(res.raw)
+                if save and res.raw:
+                    os.makedirs(save, exist_ok=True)
+                    with open(os.path.join(save, f"{site}.html"), "wb") as fh:
+                        fh.write(res.raw)
+                    page_url = str(res.meta.get("final_url") or _url or "")
+                    with open(os.path.join(save, f"{site}.json"), "w") as fh:
+                        json.dump({"site": site, "query": query, "url": page_url}, fh)
             except TimeoutError:
                 row = {"status": "error", "verdict": "blocked", "why": f"timed out after {timeout}s"}
             except Exception as e:  # report and go on
                 row = {"status": "error", "verdict": "blocked", "why": f"{type(e).__name__}: {e}"[:300]}
             row |= {"site": site, "query": query, "seconds": round(time.monotonic() - t, 1)}
+            used = USAGE.get(site.removeprefix("www."))
+            if used and used.calls:
+                row["llm"] = used.as_dict()
             print(json.dumps(row, ensure_ascii=False), flush=True)
             out.append(row)
     return out
@@ -173,18 +192,31 @@ def main() -> None:
     ap.add_argument("--keep-profiles", action="store_true", help="use the normal CARSTAT_HOME (learned recipes kept)")
     ap.add_argument("--out", help="write all rows as JSON here")
     ap.add_argument("--dump", help="save the last page seen for every case that isn't ok in this folder")
+    ap.add_argument("--engine", choices=["v1", "v2"], help="extraction engine (default: CARSTAT_EXTRACT_ENGINE)")
+    ap.add_argument("--save", help="save the last page + its url and query of every case (for extract_compare)")
     a = ap.parse_args()
+    if a.engine:
+        os.environ["CARSTAT_EXTRACT_ENGINE"] = a.engine
     if not a.keep_profiles:
         os.environ["CARSTAT_HOME"] = tempfile.mkdtemp(prefix="carstat-regress-")
     pool = {"dev": CASES, "holdout": HOLDOUT, "all": CASES + HOLDOUT}[a.set]
     cases = [c for c in pool if not a.sites or c[0] in a.sites]
-    rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump))
-    print("\n| site | query | verdict | items (matching) | pages | why |\n|---|---|---|---|---|---|")
+    rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump, a.save))
+    print(
+        "\n| site | query | verdict | items (matching) | pages | LLM calls / tokens in+out / $ | why |"
+        "\n|---|---|---|---|---|---|---|"
+    )
     for r in rows:
+        u = r.get("llm") or {}
+        cost = f"{u['calls']} / {u['input_tokens']}+{u['output_tokens']} / {u['usd']:.4f}" if u else "-"
         print(
             f"| {r['site']} | {r['query']} | {r['verdict']} | {r.get('items', 0)} ({r.get('matching', '-')}) "
-            f"| {r.get('pages') or '-'} | {str(r.get('why', '')).replace('|', '/')[:160]} |"
+            f"| {r.get('pages') or '-'} | {cost} | {str(r.get('why', '')).replace('|', '/')[:160]} |"
         )
+    spent = [r["llm"] for r in rows if r.get("llm")]
+    if spent:
+        total = sum(x["usd"] for x in spent)
+        print(f"LLM: {sum(x['calls'] for x in spent)} calls, ${total:.4f} total, ${total / len(rows):.4f} per site")
     unseen = {site for site, _ in HOLDOUT}
     for label, part in (
         ("dev", [r for r in rows if r["site"] not in unseen]),
