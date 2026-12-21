@@ -117,7 +117,7 @@ async def _ask_llm(
     except Exception as e:
         info["llm"] = llm_mod.failed(e)
         return None, info
-    llm_mod.record(site, i, o)
+    llm_mod.record(site, i, o, client)
     info["llm"] = {"input_tokens": i, "output_tokens": o}
     if not read.is_listing or not read.entries:
         info["llm_said"] = "not a listing"

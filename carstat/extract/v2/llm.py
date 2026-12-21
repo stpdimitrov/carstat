@@ -9,10 +9,13 @@ Token use is recorded per site (USAGE) for the cost report. Tests swap the clien
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -93,10 +96,13 @@ class Usage:
     calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    paid_input: int = 0  # tokens billed by Anthropic (a gateway's free models cost nothing here)
+    paid_output: int = 0
+    models: set[str] = field(default_factory=set)  # the models that actually answered
 
     def cost(self) -> float:
         s = get_settings()
-        return (self.input_tokens * s.llm_price_in_per_mtok + self.output_tokens * s.llm_price_out_per_mtok) / 1e6
+        return (self.paid_input * s.llm_price_in_per_mtok + self.paid_output * s.llm_price_out_per_mtok) / 1e6
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +110,7 @@ class Usage:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "usd": round(self.cost(), 5),
+            "models": sorted(self.models),
         }
 
 
@@ -115,14 +122,40 @@ class LLM(Protocol):
     async def pick_listing(self, links: str, site: str, words: str) -> tuple[Picked, int, int]: ...
 
 
+_JSON_ONLY = """
+
+Answer with one JSON object only, no prose and no code fence, matching this JSON schema:
+"""
+
+
+def _json_in(text: str) -> str:
+    """The JSON object in a model's text answer (a fence or a sentence around it is dropped)."""
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    start = text.find("{")
+    return text[start:] if start > 0 else text
+
+
 class ClaudeLLM:
+    """Anthropic's Messages API, or a gateway that speaks it (CARSTAT_LLM_BASE_URL)."""
+
     def __init__(self) -> None:
         import anthropic
 
         self.s = get_settings()
-        self.client = anthropic.AsyncAnthropic()
+        kw: dict[str, Any] = {}
+        if self.s.llm_base_url:
+            kw["base_url"] = self.s.llm_base_url
+        if self.s.llm_api_key:
+            kw["api_key"] = self.s.llm_api_key
+        self.client = anthropic.AsyncAnthropic(**kw)
+        host = urlsplit(str(self.client.base_url)).hostname or ""
+        self.gateway = not host.endswith("anthropic.com")  # not Anthropic: other models, no billing here
+        self.paid = not self.gateway
+        self.last_model: str | None = None
 
     async def _parse(self, system: str, user: str, out: type[BaseModel], max_tokens: int) -> tuple[Any, int, int]:
+        if self.gateway:
+            return await self._parse_text(system, user, out, max_tokens)
         resp = await self.client.messages.parse(
             model=self.s.llm_model,
             max_tokens=max_tokens,
@@ -131,9 +164,33 @@ class ClaudeLLM:
             messages=[{"role": "user", "content": user}],
             output_format=out,
         )
+        self.last_model = resp.model
         if resp.stop_reason == "refusal" or resp.parsed_output is None:
             raise RuntimeError(f"no answer from the model ({resp.stop_reason})")
         return resp.parsed_output, resp.usage.input_tokens, resp.usage.output_tokens
+
+    async def _parse_text(self, system: str, user: str, out: type[BaseModel], max_tokens: int) -> tuple[Any, int, int]:
+        """A gateway's model may not honour structured outputs: ask for JSON, validate it, one retry."""
+        system = system + _JSON_ONLY + json.dumps(out.model_json_schema())
+        messages: list[Any] = [{"role": "user", "content": user}]
+        i = o = 0
+        for attempt in range(2):
+            resp = await self.client.messages.create(
+                model=self.s.llm_model, max_tokens=max_tokens, system=system, messages=messages
+            )
+            self.last_model = resp.model
+            i, o = i + resp.usage.input_tokens, o + resp.usage.output_tokens
+            text = "".join(getattr(b, "text", "") for b in resp.content)
+            try:
+                return out.model_validate_json(_json_in(text)), i, o
+            except ValueError as e:
+                if attempt:
+                    raise RuntimeError(f"{resp.model} gave no valid JSON: {str(e)[:120]}") from e
+                messages += [
+                    {"role": "assistant", "content": text or "{}"},
+                    {"role": "user", "content": f"That was not valid JSON for the schema ({str(e)[:300]}). JSON only."},
+                ]
+        raise AssertionError("unreachable")
 
     async def read_listing(self, page: str, base_url: str) -> tuple[ListingRead, int, int]:
         user = f"Page address: {base_url}\n\n{page}"
@@ -181,7 +238,10 @@ def get_llm(profile: Any = None) -> LLM | None:
     return _llm
 
 
-SIGN_IN_HINT = "run `ant auth login` (or set ANTHROPIC_API_KEY), then `uv sync --extra llm`"
+SIGN_IN_HINT = (
+    "run `ant auth login` or set ANTHROPIC_API_KEY (a gateway: CARSTAT_LLM_BASE_URL + CARSTAT_LLM_API_KEY), "
+    "then `uv sync --extra llm`"
+)
 
 
 def off_reason(profile: Any = None) -> str | None:
@@ -216,8 +276,13 @@ def budget_left(site: str) -> bool:
     return USAGE[site].calls < get_settings().llm_calls_per_site
 
 
-def record(site: str, i: int, o: int) -> None:
+def record(site: str, i: int, o: int, client: Any = None) -> None:
     u = USAGE[site]
     u.calls += 1
     u.input_tokens += i
     u.output_tokens += o
+    if getattr(client, "paid", True):
+        u.paid_input += i
+        u.paid_output += o
+    if model := getattr(client, "last_model", None):
+        u.models.add(str(model))

@@ -484,3 +484,29 @@ def test_shared_button_text_is_taken_off_titles_and_off_link_names_dropped() -> 
     v = judge("html#0", items, BASE)
     assert v.items[0]["title"] == "Fiat Panda 1.0 Lounge" and len(v.items) == 7
     assert v.reasons["name not in its link"] == 1
+
+
+async def test_a_gateway_is_read_as_json_text_and_costs_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("anthropic")
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("CARSTAT_LLM_BASE_URL", "http://localhost:3001")
+    monkeypatch.setenv("CARSTAT_LLM_API_KEY", "freellmapi-test")
+    client = llm_mod.ClaudeLLM()
+    assert client.gateway and not client.paid
+    answers = ["Sure! here it is", '```json\n{"urls": ["/cars/fiat/panda/"], "template": null}\n```']
+    sent: list[dict[str, Any]] = []
+
+    async def create(**kw: Any) -> Any:
+        sent.append(kw)
+        text = answers[len(sent) - 1]
+        usage = SimpleNamespace(input_tokens=100, output_tokens=10)
+        return SimpleNamespace(model="qwen3-coder", content=[SimpleNamespace(text=text)], usage=usage)
+
+    monkeypatch.setattr(client.client.messages, "create", create)
+    picked, i, o = await client.pick_listing("links", "example-cars.test", "fiat panda")
+    assert picked.urls == ["/cars/fiat/panda/"] and (i, o) == (200, 20) and len(sent) == 2
+    assert "JSON schema" in sent[0]["system"] and "output_config" not in sent[0]
+    llm_mod.record("example-cars.test", i, o, client)
+    u = llm_mod.USAGE["example-cars.test"].as_dict()
+    assert u["usd"] == 0 and u["models"] == ["qwen3-coder"]

@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     # site's recipe and listing address, later runs reuse them for free); "always"; "off"
     ai_mode: Literal["off", "onboard", "always"] = "onboard"
     llm_model: str = "claude-haiku-5-5"
+    # another server speaking Anthropic's Messages API (a gateway such as FreeLLMAPI: http://localhost:3001).
+    # Unset: Anthropic (or ANTHROPIC_BASE_URL). A gateway's answers are read as JSON from the text, since
+    # its models may not support structured outputs, and cost $0 in the report.
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
     llm_effort: str = "low"
     llm_max_page_chars: int = 60_000  # compacted page sent to the model (~15k tokens)
     llm_calls_per_site: int = 6  # per process: extraction + navigation calls on one site

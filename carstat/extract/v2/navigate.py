@@ -70,7 +70,7 @@ async def listing_urls(
         picked, i, o = await client.pick_listing(links, site, words)
     except Exception as e:
         return [], None, f"model {llm_mod.failed(e)}"
-    llm_mod.record(site, i, o)
+    llm_mod.record(site, i, o, client)
     host = urlsplit(base_url).hostname
     urls = []
     for u in picked.urls[:3]:

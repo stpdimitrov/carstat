@@ -97,6 +97,12 @@ later run uses them with no model call. `always` calls it whenever the rules fai
 Settings: `CARSTAT_EXTRACT_ENGINE` (v1|v2), `CARSTAT_EXTRACT_LLM`, `CARSTAT_LLM_MODEL`, `CARSTAT_LLM_EFFORT`,
 `CARSTAT_LLM_MAX_PAGE_CHARS`, `CARSTAT_LLM_CALLS_PER_SITE`, `CARSTAT_AI_MODE`.
 
+**Free models via a gateway** (`CARSTAT_LLM_BASE_URL`, `CARSTAT_LLM_API_KEY`): any server that speaks
+Anthropic's Messages API, such as FreeLLMAPI (`http://localhost:3001`). Claude model names there are
+aliases, so another model answers: carstat then asks for JSON in the prompt instead of structured outputs,
+validates it with the same schema (one retry), reports the model that answered, and counts $0. Its
+recipes go through the same gate as Claude's before they are saved.
+
 ## Second holdout run fixes (no model)
 
 - **Record links, not category/filter links.** A link is an entry when its address carries an id (≥5

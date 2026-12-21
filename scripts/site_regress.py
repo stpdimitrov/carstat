@@ -211,7 +211,12 @@ def main() -> None:
     import subprocess
 
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-    print(f"code {head or '?'}, engine {get_settings().extract_engine}, AI mode {get_settings().ai_mode}", flush=True)
+    st = get_settings()
+    where = st.llm_base_url or os.environ.get("ANTHROPIC_BASE_URL") or "Anthropic"
+    print(
+        f"code {head or '?'}, engine {st.extract_engine}, AI mode {st.ai_mode}, model {st.llm_model} via {where}",
+        flush=True,
+    )
     if v2 and llm_mod.get_llm() is None:
         print(f"!! MODEL OFF: {llm_mod.off_reason() or 'CARSTAT_EXTRACT_LLM is false'}", flush=True)
     rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump, a.save))
@@ -222,6 +227,8 @@ def main() -> None:
     for r in rows:
         u = r.get("llm") or {}
         cost = f"{u['calls']} / {u['input_tokens']}+{u['output_tokens']} / {u['usd']:.4f}" if u else "-"
+        if u.get("models"):
+            cost += f" ({', '.join(u['models'])})"
         print(
             f"| {r['site']} | {r['query']} | {r['verdict']} | {r.get('items', 0)} ({r.get('matching', '-')}) "
             f"| {r.get('pages') or '-'} | {cost} | {str(r.get('why', '')).replace('|', '/')[:160]} |"
