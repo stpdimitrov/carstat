@@ -43,7 +43,9 @@ class Settings(BaseSettings):
     # Unset: Anthropic (or ANTHROPIC_BASE_URL). A gateway's answers are read as JSON from the text, since
     # its models may not support structured outputs, and cost $0 in the report.
     llm_base_url: str | None = None
-    llm_api_key: str | None = None
+    llm_api_key: str | None = None  # sent as a Bearer token to a gateway (x-api-key to Anthropic)
+    # refuse any model whose id doesn't end in ":free" (OpenRouter's free models; "openrouter/free" picks one)
+    llm_free_only: bool = False
     llm_effort: str = "low"
     llm_max_page_chars: int = 60_000  # compacted page sent to the model (~15k tokens)
     llm_calls_per_site: int = 6  # per process: extraction + navigation calls on one site

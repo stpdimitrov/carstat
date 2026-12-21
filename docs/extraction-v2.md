@@ -101,7 +101,9 @@ Settings: `CARSTAT_EXTRACT_ENGINE` (v1|v2), `CARSTAT_EXTRACT_LLM`, `CARSTAT_LLM_
 Anthropic's Messages API, such as FreeLLMAPI (`http://localhost:3001`). Claude model names there are
 aliases, so another model answers: carstat then asks for JSON in the prompt instead of structured outputs,
 validates it with the same schema (one retry), reports the model that answered, and counts $0. Its
-recipes go through the same gate as Claude's before they are saved.
+recipes go through the same gate as Claude's before they are saved. OpenRouter works the same way
+(`https://openrouter.ai/api`, model `openrouter/free` or any `...:free` id); `CARSTAT_LLM_FREE_ONLY=true`
+refuses any other model id. A 429 turns the model off for the run with the reason in the report.
 
 ## Second holdout run fixes (no model)
 

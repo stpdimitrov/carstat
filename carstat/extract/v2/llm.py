@@ -128,6 +128,10 @@ Answer with one JSON object only, no prose and no code fence, matching this JSON
 """
 
 
+def is_free(model: str) -> bool:
+    return model.endswith(":free") or model == "openrouter/free"
+
+
 def _json_in(text: str) -> str:
     """The JSON object in a model's text answer (a fence or a sentence around it is dropped)."""
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
@@ -142,14 +146,20 @@ class ClaudeLLM:
         import anthropic
 
         self.s = get_settings()
+        if self.s.llm_free_only and not is_free(self.s.llm_model):
+            raise ValueError(f"CARSTAT_LLM_FREE_ONLY is on and {self.s.llm_model} is not a :free model")
         kw: dict[str, Any] = {}
         if self.s.llm_base_url:
             kw["base_url"] = self.s.llm_base_url
+        host = urlsplit(self.s.llm_base_url or "").hostname or ""
+        self.gateway = bool(host) and not host.endswith("anthropic.com")  # other models, no billing here
         if self.s.llm_api_key:
-            kw["api_key"] = self.s.llm_api_key
+            # gateways (OpenRouter, FreeLLMAPI) take the key as a Bearer token
+            kw["auth_token" if self.gateway else "api_key"] = self.s.llm_api_key
         self.client = anthropic.AsyncAnthropic(**kw)
-        host = urlsplit(str(self.client.base_url)).hostname or ""
-        self.gateway = not host.endswith("anthropic.com")  # not Anthropic: other models, no billing here
+        if not self.s.llm_base_url:
+            host = urlsplit(str(self.client.base_url)).hostname or ""
+            self.gateway = not host.endswith("anthropic.com")
         self.paid = not self.gateway
         self.last_model: str | None = None
 
@@ -179,6 +189,8 @@ class ClaudeLLM:
                 model=self.s.llm_model, max_tokens=max_tokens, system=system, messages=messages
             )
             self.last_model = resp.model
+            if self.s.llm_free_only and not is_free(str(resp.model)):
+                log.warning("free-only: %s answered for %s", resp.model, self.s.llm_model)
             i, o = i + resp.usage.input_tokens, o + resp.usage.output_tokens
             text = "".join(getattr(b, "text", "") for b in resp.content)
             try:
@@ -232,7 +244,7 @@ def get_llm(profile: Any = None) -> LLM | None:
         try:
             _llm = ClaudeLLM()
         except Exception as e:  # ImportError, missing credentials
-            _disabled = f"{type(e).__name__}: {e}"[:160] + f"; {SIGN_IN_HINT}"
+            _disabled = f"{type(e).__name__}: {e}"[:160] + ("" if isinstance(e, ValueError) else f"; {SIGN_IN_HINT}")
             log.warning("LLM extraction off: %s", _disabled)
             return None
     return _llm
@@ -262,7 +274,9 @@ def failed(e: BaseException) -> str:
     name, text = type(e).__name__, str(e).lower()
     if name in {"AuthenticationError", "PermissionDeniedError"} or "credential" in text:
         why = f"{name}: model sign-in failed; {SIGN_IN_HINT}"
-    elif "credit balance" in text or "billing" in text:
+    elif name == "RateLimitError" or " 429" in f" {text}":
+        why = f"{name}: the model's rate limit is reached (free tiers allow few calls a day); try again later"
+    elif "credit balance" in text or "billing" in text or "insufficient credits" in text:
         why = f"{name}: the Anthropic account has no credit; add credit in the Claude Console (Plans & Billing)"
     else:
         return f"failed: {name}: {e}"[:200]

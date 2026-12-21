@@ -494,6 +494,7 @@ async def test_a_gateway_is_read_as_json_text_and_costs_nothing(monkeypatch: pyt
     monkeypatch.setenv("CARSTAT_LLM_API_KEY", "freellmapi-test")
     client = llm_mod.ClaudeLLM()
     assert client.gateway and not client.paid
+    assert client.client.auth_token == "freellmapi-test"  # Bearer, as gateways want
     answers = ["Sure! here it is", '```json\n{"urls": ["/cars/fiat/panda/"], "template": null}\n```']
     sent: list[dict[str, Any]] = []
 
@@ -510,3 +511,32 @@ async def test_a_gateway_is_read_as_json_text_and_costs_nothing(monkeypatch: pyt
     llm_mod.record("example-cars.test", i, o, client)
     u = llm_mod.USAGE["example-cars.test"].as_dict()
     assert u["usd"] == 0 and u["models"] == ["qwen3-coder"]
+
+
+def test_free_only_refuses_a_paid_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("anthropic")
+    monkeypatch.setenv("CARSTAT_EXTRACT_LLM", "true")
+    monkeypatch.setenv("CARSTAT_LLM_BASE_URL", "https://openrouter.ai/api")
+    monkeypatch.setenv("CARSTAT_LLM_API_KEY", "sk-or-test")
+    monkeypatch.setenv("CARSTAT_LLM_FREE_ONLY", "true")
+    monkeypatch.setenv("CARSTAT_LLM_MODEL", "anthropic/claude-haiku-5.5")
+    assert llm_mod.get_llm() is None and "not a :free model" in (llm_mod.off_reason() or "")
+    llm_mod.set_llm(None)
+    monkeypatch.setenv("CARSTAT_LLM_MODEL", "z-ai/glm-5.3:free")
+    assert llm_mod.get_llm() is not None
+
+
+async def test_a_rate_limit_turns_the_model_off_with_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    class RateLimitError(Exception):
+        pass
+
+    class Limited(FakeLLM):
+        async def read_listing(self, page: str, base_url: str) -> tuple[ListingRead, int, int]:
+            self.reads += 1
+            raise RateLimitError("429 rate limit exceeded: free-models-per-day")
+
+    fake = Limited()
+    use(monkeypatch, fake)
+    for _ in range(2):
+        await v2.extract(CARSALES_LIKE, URL)
+    assert fake.reads == 1 and "rate limit" in (llm_mod.off_reason() or "")
