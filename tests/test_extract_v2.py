@@ -452,3 +452,35 @@ async def test_ai_mode_onboard_calls_the_model_only_for_a_new_site(monkeypatch: 
     monkeypatch.setenv("CARSTAT_AI_MODE", "always")
     await v2.extract(CARSALES_LIKE, URL, onboarded)
     assert fake.reads == 2
+
+
+async def test_no_credit_turns_the_model_off_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    class BadRequestError(Exception):
+        pass
+
+    class Broke(FakeLLM):
+        async def read_listing(self, page: str, base_url: str) -> tuple[ListingRead, int, int]:
+            self.reads += 1
+            raise BadRequestError("400 Your credit balance is too low to access the Anthropic API.")
+
+    fake = Broke()
+    use(monkeypatch, fake)
+    for _ in range(2):
+        await v2.extract(CARSALES_LIKE, URL)
+    assert fake.reads == 1 and "credit" in (llm_mod.off_reason() or "")
+
+
+def test_shared_button_text_is_taken_off_titles_and_off_link_names_dropped() -> None:
+    from carstat.extract.v2.validate import judge
+
+    items = [
+        {
+            "title": f"Save to favourites Fiat Panda 1.{n} Lounge",
+            "url": f"{BASE[:30]}/v/cars/fiat-panda-1{n}-lounge-{70000 + n}",
+        }
+        for n in range(7)
+    ]
+    items.append({"title": "On request", "url": f"{BASE[:30]}/v/cars/fiat-panda-easy-79999"})
+    v = judge("html#0", items, BASE)
+    assert v.items[0]["title"] == "Fiat Panda 1.0 Lounge" and len(v.items) == 7
+    assert v.reasons["name not in its link"] == 1

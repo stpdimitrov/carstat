@@ -236,3 +236,12 @@ def test_script_opened_entries_beat_a_block_of_link_lists():
     page = f'<html><body><div class="results">{cards}</div><div class="seo">{seo}</div></body></html>'
     items = extract_items(page, "https://www.cars.example/lst")
     assert len(items) == 20 and items[0]["id"] == "g0000-x"
+
+
+def test_a_pager_link_that_drops_the_search_words_gets_them_back():
+    from carstat.discovery.pagination import keep_query
+
+    base = "https://x.test/results/?keyword=Acme+540"
+    assert keep_query("https://x.test/results/?page=2", base) == "https://x.test/results/?page=2&keyword=Acme+540"
+    assert keep_query("https://x.test/results/?keyword=Acme&page=2", base).count("keyword") == 1
+    assert keep_query("https://x.test/other/?page=2", base) == "https://x.test/other/?page=2"

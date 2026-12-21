@@ -371,3 +371,17 @@ def test_no_let_off_when_every_word_is_missing():
     items = [{"title": f"Chair {i}", "price": "$ 10"} for i in range(5)]
     res, _ = check(result(items), Filters(words=["volkswagen", "golf"]), min_match_rate=0.6, count_tolerance=0.15)
     assert res.status == JobStatus.NEEDS_REVIEW
+
+
+def test_entries_from_another_section_are_dropped():
+    items = [{"title": f"Acme 540 n{n}", "url": f"https://x.test/v/machines/acme-540-{n}"} for n in range(9)]
+    items.append({"title": "Acme 540 spare belt", "url": "https://x.test/v/parts/acme-540-belt-1"})
+    res, rep = check(result(items), Filters(words=["acme", "540"]), min_match_rate=0.6, count_tolerance=0.15)
+    assert rep.ok and len(res.data["items"]) == 9 and "v/parts" in " ".join(rep.notes)
+
+
+def test_slug_paths_are_not_sections():
+    items = [{"title": f"Acme 540 n{n}", "url": f"https://x.test/detail/acme-540-{n}/A{n}x"} for n in range(9)]
+    items.append({"title": "Acme 540 z", "url": "https://x.test/detail-top/acme-540-z/Az"})
+    res, _ = check(result(items), Filters(words=["acme", "540"]), min_match_rate=0.6, count_tolerance=0.15)
+    assert len(res.data["items"]) == 10

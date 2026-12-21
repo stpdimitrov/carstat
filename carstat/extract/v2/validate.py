@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
@@ -130,13 +131,59 @@ def entry_problem(item: dict[str, Any], base_url: str, labels: set[str]) -> str 
     return None
 
 
+def _words(text: str) -> set[str]:
+    plain = unicodedata.normalize("NFKD", text.lower()).encode("ascii", "ignore").decode()
+    return {w for w in re.findall(r"[a-z0-9]+", plain) if len(w) >= 3 and not w.isdigit()}
+
+
+def strip_shared_prefix(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Button text glued before most titles ("Save to favourites Fiat Panda ..."): taken off."""
+    titles = [str(i.get("title") or "").split() for i in items]
+    if len(items) < 4:
+        return items
+    for n in range(4, 1, -1):
+        heads = Counter(" ".join(t[:n]) for t in titles if len(t) > n)
+        if not heads:
+            continue
+        head, count = heads.most_common(1)[0]
+        cut = len(head) + 1
+        hit = [i for i in items if str(i.get("title") or "").startswith(head + " ")]
+        # button text: its words are in no link, and what follows it is the name the links spell
+        in_links = sum(bool(_words(head) & _words(str(i.get("url") or ""))) for i in hit)
+        rest_spelled = sum(bool(_words(str(i["title"])[cut:]) & _words(str(i.get("url") or ""))) for i in hit)
+        if count * 2 >= len(items) and in_links * 5 <= len(hit) and rest_spelled * 2 >= len(hit):
+            return [
+                {**i, "title": str(i["title"])[cut:].strip()} if str(i.get("title") or "").startswith(head + " ") else i
+                for i in items
+            ]
+    return items
+
+
+def _off_link(items: list[dict[str, Any]]) -> set[int]:
+    """Entries whose name shares no word with their own link, where nearly all others' names do: the
+    name is some other text of the card ("On request", a badge)."""
+    pairs = [
+        (n, _words(str(i.get("title") or "")), _words(urlsplit(str(i.get("url") or "")).path))
+        for n, i in enumerate(items)
+    ]
+    pairs = [(n, t, u) for n, t, u in pairs if u]
+    if len(pairs) < 5:
+        return set()
+    spelled = {n for n, t, u in pairs if t & u}
+    if len(spelled) < 0.8 * len(pairs):
+        return set()
+    return {n for n, _, _ in pairs if n not in spelled}
+
+
 def judge(source: str, items: list[dict[str, Any]], base_url: str) -> Verdict:
+    items = strip_shared_prefix(items)
     labels = _labels(items)
+    off = _off_link(items)
     v = Verdict(source=source, items=[], total=len(items))
     seen: Counter[str] = Counter(str(i.get("url") or "") for i in items)
     kept: set[str] = set()
-    for i in items:
-        why = entry_problem(i, base_url, labels)
+    for n, i in enumerate(items):
+        why = entry_problem(i, base_url, labels) or ("name not in its link" if n in off else None)
         url = str(i.get("url") or "")
         if why is None and seen[url] * 3 > len(items) and seen[url] > 2:
             why = "shared link"

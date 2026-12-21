@@ -170,6 +170,20 @@ def page_url(url: str, n: int, raw: bytes | str = b"") -> str:
     return u._replace(query=urlencode([*q, (name, str(n))])).geturl()
 
 
+def keep_query(nxt: str, base: str) -> str:
+    """A pager link on the same path that drops the search's own parameters (/results/?page=2 after
+    /results/?keyword=x) lists everything: put the missing ones back."""
+    n, b = urlsplit(nxt), urlsplit(base)
+    if n.netloc != b.netloc or n.path.rstrip("/") != b.path.rstrip("/"):
+        return nxt
+    have = {k.lower() for k, _ in parse_qsl(n.query, keep_blank_values=True)}
+    pages = {p.lower() for p in _PAGE_PARAMS}
+    lost = [(k, v) for k, v in parse_qsl(b.query) if k.lower() not in have and k.lower() not in pages and v]
+    if not lost:
+        return nxt
+    return n._replace(query=urlencode([*parse_qsl(n.query, keep_blank_values=True), *lost])).geturl()
+
+
 def _items(res: FetchResult) -> list[Any] | None:
     data = res.data if isinstance(res.data, dict) else None
     items = data.get("items") if data else None
@@ -244,6 +258,9 @@ async def paginate(
     kinds = {_shape(i) for i in items}
     while len(pages) < max_pages:
         nxt = find_next_page(page.raw or b"", base, seen)
+        if nxt:
+            nxt = keep_query(nxt, base)
+            nxt = None if nxt in seen else nxt
         # count shown but pages linked only by script; or no pager in the HTML at all under a full page:
         # try the page's own page parameter (kept only while it brings new entries of the same kind)
         guess = (total and len(pages) < total) or (not total and (synth or len(pages) == 1) and len(items) >= 10)

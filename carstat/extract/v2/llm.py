@@ -197,15 +197,19 @@ def off_reason(profile: Any = None) -> str | None:
 
 
 def failed(e: BaseException) -> str:
-    """Note a failed call. A sign-in or permission failure turns the model off for the run, loudly."""
+    """Note a failed call. A sign-in, permission or billing failure turns the model off for the run, loudly."""
     global _disabled
-    name = type(e).__name__
-    if name in {"AuthenticationError", "PermissionDeniedError"} or "credential" in str(e).lower():
-        if not _disabled:
-            _disabled = f"{name}: model sign-in failed; {SIGN_IN_HINT}"
-            log.error("LLM extraction off: %s", _disabled)
-        return _disabled
-    return f"failed: {name}: {e}"[:200]
+    name, text = type(e).__name__, str(e).lower()
+    if name in {"AuthenticationError", "PermissionDeniedError"} or "credential" in text:
+        why = f"{name}: model sign-in failed; {SIGN_IN_HINT}"
+    elif "credit balance" in text or "billing" in text:
+        why = f"{name}: the Anthropic account has no credit; add credit in the Claude Console (Plans & Billing)"
+    else:
+        return f"failed: {name}: {e}"[:200]
+    if not _disabled:
+        _disabled = why
+        log.error("LLM extraction off: %s", why)
+    return _disabled
 
 
 def budget_left(site: str) -> bool:

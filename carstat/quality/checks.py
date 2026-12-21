@@ -11,6 +11,7 @@ and a person approves or rejects it (POST /v1/jobs/{id}/approve | reject).
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -126,6 +127,23 @@ def _path_words(url: str | None) -> set[str]:
     return {t.lower() for t in _TOKEN.findall(unquote(urlsplit(url).path))}
 
 
+def _other_sections(items: list[Any]) -> tuple[set[int], str] | None:
+    """Entries filed under another section than nearly all the rest (/v/cars/... vs /v/car-parts/...): a
+    search across the whole site mixes in parts and accessories. Only when one section holds 75%+."""
+    secs: dict[int, tuple[str, str]] = {}
+    for n, i in enumerate(items):
+        parts = [p for p in urlsplit(str(i.get("url") or "") if isinstance(i, dict) else "").path.split("/") if p]
+        if len(parts) >= 3:
+            secs[n] = (parts[0], parts[1])
+    if len(secs) < 8:
+        return None
+    (top, count), *_ = Counter(secs.values()).most_common(1)
+    if count < 0.75 * len(secs) or count == len(secs):
+        return None
+    out = {n for n, sec in secs.items() if sec[0] == top[0] and sec != top}
+    return (out, ", ".join(sorted({"/".join(secs[n]) for n in out}))) if out else None
+
+
 def check(
     res: FetchResult,
     f: Filters | None,
@@ -182,6 +200,9 @@ def check(
             return all(has(name, w) for w in named) and all(has(text, w) for w in left) and item_matches(i, ranges)
 
         keep = [i for i in items if fits(i)]
+        if other := _other_sections(keep):
+            keep = [i for n, i in enumerate(keep) if n not in other[0]]
+            rep.notes.append(f"dropped {len(other[0])} entries from other sections of the site ({other[1]})")
         rep.matched = len(keep)
         rate = len(keep) / len(items) if items else 1.0
         if items and rate < min_match_rate:
