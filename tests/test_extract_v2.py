@@ -291,7 +291,7 @@ async def test_without_the_model_a_page_of_bad_entries_gives_none() -> None:
     assert all("info-modal" in str(i.get("url")) or "Corolla" not in str(i.get("title")) for i in v1)
     got = await v2.extract(CARSALES_LIKE, URL)
     assert got["items"] == []  # held for a person rather than stored as prices with modal links
-    assert got["extract"]["llm"] == "off"
+    assert got["extract"]["llm"].startswith("off")
 
 
 def test_compact_page_keeps_selectors_and_drops_scripts() -> None:
@@ -379,3 +379,76 @@ async def test_site_search_asks_the_model_when_no_link_names_the_words(monkeypat
     assert "the model named https://shop.example/find?text=blue+lamp" in res.meta["site_search"]
     assert len(res.data["items"]) == 4
     assert "Our stores" in fake.seen[0]  # the model saw the site's links
+
+
+# -- second holdout run: category/filter links passed as entries, the site's own abbreviation, silent sign-in --
+
+
+def test_entry_ids_tell_records_from_category_links() -> None:
+    from carstat.extract.v2.validate import has_entry_id
+
+    assert has_entry_id("https://www.example-cars.test/auto/fiat-panda-lounge-672553916.htm")
+    assert has_entry_id("https://www.example-cars.test/v/a1b2c3d4-e5f6-4711-8899-aabbccddeeff")
+    assert has_entry_id("https://www.example-cars.test/item/aZ8kQ2xLp9")
+    assert not has_entry_id("https://www.example-cars.test/l/fiat/panda/")
+    assert not has_entry_id("https://www.example-cars.test/cars?make=fiat&body=hatch")
+    assert not has_entry_id("https://www.example-cars.test/reviews/fiat-panda-2015-review")
+
+
+FILTERS = "".join(
+    f'<li class="facet"><a href="/cars/fiat/panda/{b}/">Fiat Panda {b}</a></li>'
+    for b in ("hatch", "van", "cross", "sport", "lounge", "easy", "city", "trekking")
+)
+RECORD_CARDS = "".join(
+    f'<article class="tile"><a href="/details/fiat-panda-12-lounge-{90000 + n}"><img alt="photo"></a>'
+    f"<div><span>FIAT PANDA 1.2 LOUNGE</span><span>{5000 + n} €</span>"
+    f'<a href="/details/fiat-panda-12-lounge-{90000 + n}">Details</a></div></article>'
+    for n in range(8)
+)
+
+
+def test_filter_links_lose_to_record_links() -> None:
+    html = page(f'<ul class="facets">{FILTERS}</ul><section class="results">{RECORD_CARDS}</section>')
+    got = v2.extract_sync(html, BASE)
+    items = got["items"]
+    assert len(items) == 8 and all("/details/" in i["url"] for i in items)
+    assert items[0]["title"].lower() == "fiat panda 1.2 lounge"  # the text that spells the link, not "Details"
+    assert "5000" in str(items[0].get("price"))
+
+
+async def test_a_failed_sign_in_turns_the_model_off_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    class AuthenticationError(Exception):
+        pass
+
+    class NoKey(FakeLLM):
+        async def read_listing(self, page: str, base_url: str) -> tuple[ListingRead, int, int]:
+            self.reads += 1
+            raise AuthenticationError("invalid x-api-key")
+
+    fake = NoKey()
+    use(monkeypatch, fake)
+    for _ in range(3):
+        got = await v2.extract(CARSALES_LIKE, URL)
+    assert fake.reads == 1  # off after the first failure, not retried per page
+    reason = llm_mod.off_reason() or ""
+    assert "AuthenticationError" in reason and "ant auth login" in reason
+    assert "ant auth login" in str(got["extract"].get("llm"))
+
+
+async def test_ai_mode_onboard_calls_the_model_only_for_a_new_site(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    fake = FakeLLM(corolla_read(recipe=False))
+    use(monkeypatch, fake)
+    onboarded = SiteProfile(domain="example-cars.test", last_success_at=datetime.now(UTC))
+    got = await v2.extract(CARSALES_LIKE, URL, onboarded)
+    assert fake.reads == 0 and "onboarded" in got["extract"]["llm"]
+    await v2.extract(CARSALES_LIKE, URL, SiteProfile(domain="example-cars.test"))
+    assert fake.reads == 1  # a site with no good run yet is onboarded with the model
+
+    monkeypatch.setenv("CARSTAT_AI_MODE", "off")
+    await v2.extract(CARSALES_LIKE, URL, SiteProfile(domain="example-cars.test"))
+    assert fake.reads == 1
+    monkeypatch.setenv("CARSTAT_AI_MODE", "always")
+    await v2.extract(CARSALES_LIKE, URL, onboarded)
+    assert fake.reads == 2

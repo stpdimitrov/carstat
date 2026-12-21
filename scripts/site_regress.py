@@ -193,14 +193,23 @@ def main() -> None:
     ap.add_argument("--out", help="write all rows as JSON here")
     ap.add_argument("--dump", help="save the last page seen for every case that isn't ok in this folder")
     ap.add_argument("--engine", choices=["v1", "v2"], help="extraction engine (default: CARSTAT_EXTRACT_ENGINE)")
+    ap.add_argument("--ai", choices=["off", "onboard", "always"], help="AI mode (default: CARSTAT_AI_MODE, onboard)")
     ap.add_argument("--save", help="save the last page + its url and query of every case (for extract_compare)")
     a = ap.parse_args()
     if a.engine:
         os.environ["CARSTAT_EXTRACT_ENGINE"] = a.engine
+    if a.ai:
+        os.environ["CARSTAT_AI_MODE"] = a.ai
     if not a.keep_profiles:
         os.environ["CARSTAT_HOME"] = tempfile.mkdtemp(prefix="carstat-regress-")
     pool = {"dev": CASES, "holdout": HOLDOUT, "all": CASES + HOLDOUT}[a.set]
     cases = [c for c in pool if not a.sites or c[0] in a.sites]
+    from carstat.config import get_settings
+    from carstat.extract.v2 import llm as llm_mod
+
+    v2 = get_settings().extract_engine == "v2"
+    if v2 and llm_mod.get_llm() is None:
+        print(f"!! MODEL OFF: {llm_mod.off_reason() or 'CARSTAT_EXTRACT_LLM is false'}", flush=True)
     rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump, a.save))
     print(
         "\n| site | query | verdict | items (matching) | pages | LLM calls / tokens in+out / $ | why |"
@@ -217,6 +226,8 @@ def main() -> None:
     if spent:
         total = sum(x["usd"] for x in spent)
         print(f"LLM: {sum(x['calls'] for x in spent)} calls, ${total:.4f} total, ${total / len(rows):.4f} per site")
+    if v2 and llm_mod.off_reason():
+        print(f"!! MODEL OFF for this run: {llm_mod.off_reason()}")
     unseen = {site for site, _ in HOLDOUT}
     for label, part in (
         ("dev", [r for r in rows if r["site"] not in unseen]),

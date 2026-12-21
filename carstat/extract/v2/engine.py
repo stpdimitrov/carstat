@@ -16,8 +16,9 @@ from carstat.extract.items import MIN_ITEMS, decode_html, extract_item_groups
 from carstat.extract.v2 import llm as llm_mod
 from carstat.extract.v2 import recipe as recipe_mod
 from carstat.extract.v2 import structured
+from carstat.extract.v2.anchored import anchored_items
 from carstat.extract.v2.compact import compact
-from carstat.extract.v2.validate import Verdict, best, judge
+from carstat.extract.v2.validate import Verdict, best, has_entry_id, judge
 
 log = logging.getLogger(__name__)
 MAX_RECIPES = 4
@@ -46,7 +47,31 @@ def _candidates(page: str, base_url: str, profile: Any, json_calls: list[Any] | 
             out.append(v)
     for n, group in enumerate(extract_item_groups(page, base_url, limit=6)):
         out.append(judge(f"html#{n}", group, base_url))
+    if anchored := anchored_items(page, base_url):
+        out.append(judge("links", anchored, base_url))
+    if page_links_records(page, base_url) or any(v.ids >= 0.8 and v.clean >= MIN_ITEMS for v in out):
+        for v in out:
+            v.ids_required = True
     return out
+
+
+_HREF = re.compile(r"""href\s*=\s*["']([^"'#\s]+)""", re.I)
+
+
+def page_links_records(page: str, base_url: str, at_least: int = 6) -> bool:
+    """The page links several records by id (/details/...-26444248/): its listing is among those links,
+    so a list of id-less links (filters, facets, categories) is not the listing."""
+    host = urlsplit(base_url).hostname
+    seen: set[str] = set()
+    for m in _HREF.finditer(page):
+        url = urljoin(base_url, m.group(1))
+        if url in seen or not structured._same_site(urlsplit(url).hostname, host):
+            continue
+        if has_entry_id(url):
+            seen.add(url)
+            if len(seen) >= at_least:
+                return True
+    return False
 
 
 def _looks_listy(verdicts: list[Verdict], page: str, base_url: str) -> bool:
@@ -78,9 +103,9 @@ async def _ask_llm(
 ) -> tuple[Verdict | None, dict[str, Any]]:
     site = _site(base_url)
     info: dict[str, Any] = {}
-    client = llm_mod.get_llm()
+    client = llm_mod.get_llm(profile)
     if client is None or not llm_mod.budget_left(site):
-        info["llm"] = "off" if client is None else "budget spent"
+        info["llm"] = f"off ({llm_mod.off_reason(profile) or 'turned off'})" if client is None else "budget spent"
         return None, info
     from carstat.config import get_settings
 
@@ -90,7 +115,7 @@ async def _ask_llm(
     try:
         read, i, o = await client.read_listing(text, base_url)
     except Exception as e:
-        info["llm"] = f"failed: {type(e).__name__}: {e}"[:200]
+        info["llm"] = llm_mod.failed(e)
         return None, info
     llm_mod.record(site, i, o)
     info["llm"] = {"input_tokens": i, "output_tokens": o}
@@ -149,7 +174,11 @@ async def extract(
     win = best(verdicts)
     info: dict[str, Any] = {}
     # a clean structured or recipe list needs no model; a layout-only guess with dropped entries does
-    trusted = win is not None and (not win.source.startswith("html") or win.ratio >= 0.95)
+    trusted = (
+        win is not None
+        and (not win.source.startswith("html") or win.ratio >= 0.95)
+        and (win.ids >= 0.8 or not win.ids_required)
+    )
     if not trusted and _looks_listy(verdicts, page, base_url):
         got, info = await _ask_llm(page, base_url, profile, verdicts)
         if got is not None:

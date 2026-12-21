@@ -27,7 +27,12 @@ def narrow(items: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
     from carstat.discovery.query import Filters, item_matches, parse
 
     f = parse(query)
-    named = [i for i in items if item_matches(i, Filters(words=f.words))]
+
+    def share(w: str) -> float:
+        return sum(w in str(i).lower() for i in items) / max(len(items), 1)
+
+    words = [w for w in f.words if share(w) >= 0.25] or f.words  # the site's own spelling let off, as the checks do
+    named = [i for i in items if item_matches(i, Filters(words=words))]
     items = named or items
     ranges = Filters(**{**f.model_dump(), "words": []})
     return [i for i in items if item_matches(i, ranges)]

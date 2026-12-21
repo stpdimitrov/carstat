@@ -310,8 +310,17 @@ def by_content(res: FetchResult, words: list[str]) -> FetchResult:
         return res
     want = Filters(words=words)
 
-    def hits(entries: list[Any]) -> int:
-        return sum(item_matches(i, want) for i in entries if isinstance(i, dict))
+    v2 = isinstance(res.data, dict) and isinstance(res.data.get("extract"), dict)
+
+    def hits(entries: list[Any]) -> float:
+        n = sum(item_matches(i, want) for i in entries if isinstance(i, dict))
+        if not v2:
+            return n
+        # v2 lists all passed validation: word hits weigh by how many entries link a record by id, so a
+        # strip of category links that repeat the search words (#q:volkswagen+golf) loses to the listing
+        from carstat.extract.v2.validate import id_share
+
+        return n * (0.25 + 0.75 * id_share(entries))
 
     best, best_hits, call = items, hits(items), meta.get("data_call")
     url = str(meta.get("final_url") or "")
@@ -319,7 +328,6 @@ def by_content(res: FetchResult, words: list[str]) -> FetchResult:
     for entry in lists if isinstance(lists, list) else []:
         if isinstance(entry, dict) and isinstance(entry.get("items"), list):
             others.append((entry["items"], entry.get("call")))
-    v2 = isinstance(res.data, dict) and isinstance(res.data.get("extract"), dict)
     if res.raw and url and not v2:  # v2 put its other validated lists in data_lists already
         others.extend((g, None) for g in extract_item_groups(res.raw, url))
     for entries, from_call in others:
@@ -929,7 +937,7 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             from carstat.extract.v2.navigate import listing_urls
 
             home_url = str(h.meta.get("final_url") or f"https://{domain}/")
-            urls, model_tpl, how = await listing_urls(h.raw, home_url, words)
+            urls, model_tpl, how = await listing_urls(h.raw, home_url, words, profile)
             tries: list[tuple[str, str | None]] = [(apply(model_tpl, words), model_tpl)] if model_tpl else []
             tries += [(u, None) for u in urls]
             for cand, from_tpl in tries:

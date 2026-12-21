@@ -9,15 +9,43 @@ cleanliness and how many carry a price.
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from carstat.discovery.utility import is_utility
 from carstat.extract.items import INTERNAL_PATH, is_title
 from carstat.extract.v2.structured import _same_site
+
+_DIGITS = re.compile(r"\d{5,}")
+_HEX = re.compile(r"(?=[0-9a-f-]*\d)[0-9a-f]{8,}(?:-[0-9a-f]{4,})*", re.I)
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{8,16}")
+
+
+def has_entry_id(url: str) -> bool:
+    """The address names one record: a long number (/7076548, -672553916.htm), a hex or UUID, or a random
+    mixed-case token (/AeuhXSpdUyg/). Category, filter and facet pages (/corolla/hybrid-fueltype/,
+    /l/auto-diversen/) name none."""
+    parts = urlsplit(url)
+    segs = [s for s in unquote(parts.path).split("/") if s] + [v for _k, v in parse_qsl(parts.query)]
+    for seg in segs:
+        seg = seg.rsplit(".", 1)[0] if "." in seg[-6:] else seg
+        if _DIGITS.search(seg) or _HEX.search(seg):
+            return True
+        if _TOKEN.fullmatch(seg) and sum(c.isupper() for c in seg) >= 2 and sum(c.islower() for c in seg) >= 2:
+            flips = sum(1 for a, b in itertools.pairwise(seg) if a.islower() and b.isupper())
+            if flips >= 2 or any(c.isdigit() for c in seg):
+                return True
+    return False
+
+
+def id_share(items: list[dict[str, Any]]) -> float:
+    urls = [str(i.get("url") or "") for i in items if isinstance(i, dict) and i.get("url")]
+    return sum(has_entry_id(u) for u in urls) / len(urls) if urls else 0.0
+
 
 MIN_CLEAN = 3
 MIN_RATIO = 0.7
@@ -32,6 +60,11 @@ class Verdict:
     total: int
     reasons: Counter[str] = field(default_factory=Counter)
     call: dict[str, Any] | None = None  # the page's data call the entries came from
+    ids_required: bool = False  # the page links records by id: a list of id-less links is navigation
+
+    @property
+    def ids(self) -> float:
+        return id_share(self.items)
 
     @property
     def clean(self) -> int:
@@ -43,7 +76,7 @@ class Verdict:
 
     @property
     def ok(self) -> bool:
-        return self.clean >= MIN_CLEAN and self.ratio >= MIN_RATIO
+        return self.clean >= MIN_CLEAN and self.ratio >= MIN_RATIO and (not self.ids_required or self.ids >= 0.5)
 
     @property
     def score(self) -> float:
@@ -51,11 +84,12 @@ class Verdict:
             return 0.0
         fields = sum(bool(i.get("price")) for i in self.items) / len(self.items)
         bonus = 1.15 if not self.source.startswith(("html", "recipe")) else 1.0  # typed data beats layout
-        return self.clean * self.ratio**2 * (1 + 0.5 * fields) * bonus
+        return self.clean * self.ratio**2 * (1 + 0.5 * fields) * bonus * (0.25 + 0.75 * self.ids)
 
     def describe(self) -> str:
         why = ", ".join(f"{n} {r}" for r, n in self.reasons.most_common(3))
-        return f"{self.source}: {self.clean}/{self.total} clean" + (f" ({why})" if why else "")
+        ids = f", {self.ids:.0%} with ids" if self.items else ""
+        return f"{self.source}: {self.clean}/{self.total} clean{ids}" + (f" ({why})" if why else "")
 
 
 def _labels(items: list[dict[str, Any]]) -> set[str]:

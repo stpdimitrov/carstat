@@ -156,20 +156,56 @@ def set_llm(llm: LLM | None) -> None:
     _llm, _disabled = llm, None
 
 
-def get_llm() -> LLM | None:
-    """The client, or None when the model can't be used (no `anthropic` package, no credentials, turned off)."""
-    global _llm, _disabled
+def ai_allowed(profile: Any = None) -> bool:
+    """The AI mode switch: "onboard" calls the model only for a site that has never had a good run."""
     s = get_settings()
-    if not s.extract_llm or _disabled:
+    if not s.extract_llm or s.ai_mode == "off":
+        return False
+    if s.ai_mode == "always":
+        return True
+    return profile is None or getattr(profile, "last_success_at", None) is None
+
+
+def get_llm(profile: Any = None) -> LLM | None:
+    """The client, or None when the model can't be used (AI mode, no `anthropic` package, no credentials)."""
+    global _llm, _disabled
+    if _disabled or not ai_allowed(profile):
         return None
     if _llm is None:
         try:
             _llm = ClaudeLLM()
         except Exception as e:  # ImportError, missing credentials
-            _disabled = f"{type(e).__name__}: {e}"[:200]
+            _disabled = f"{type(e).__name__}: {e}"[:160] + f"; {SIGN_IN_HINT}"
             log.warning("LLM extraction off: %s", _disabled)
             return None
     return _llm
+
+
+SIGN_IN_HINT = "run `ant auth login` (or set ANTHROPIC_API_KEY), then `uv sync --extra llm`"
+
+
+def off_reason(profile: Any = None) -> str | None:
+    """Why the model is off, None when it is usable."""
+    if _disabled:
+        return _disabled
+    s = get_settings()
+    if not s.extract_llm or s.ai_mode == "off":
+        return "AI mode off"
+    if not ai_allowed(profile):
+        return "AI mode onboard: site already onboarded"
+    return None
+
+
+def failed(e: BaseException) -> str:
+    """Note a failed call. A sign-in or permission failure turns the model off for the run, loudly."""
+    global _disabled
+    name = type(e).__name__
+    if name in {"AuthenticationError", "PermissionDeniedError"} or "credential" in str(e).lower():
+        if not _disabled:
+            _disabled = f"{name}: model sign-in failed; {SIGN_IN_HINT}"
+            log.error("LLM extraction off: %s", _disabled)
+        return _disabled
+    return f"failed: {name}: {e}"[:200]
 
 
 def budget_left(site: str) -> bool:

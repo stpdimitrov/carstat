@@ -163,6 +163,20 @@ def check(
         # the site abbreviates: "VW") is not asked of the names.
         named = [w for w in left if any(has(_name_of(i), w) for i in items)] or left
 
+        # A word few entries mention (under a quarter), while most entries name all the others, is the
+        # site's own spelling of it (bilbasen lists "VW Golf" for "Volkswagen Golf", a dealer's text may
+        # still say Volkswagen): judged on the other words. At most half the words are let off, so a page
+        # about something else still fails.
+        def share(ws: list[str]) -> float:
+            return sum(all(has(str(i).lower(), w) for w in ws) for i in items) / len(items)
+
+        rare = [w for w in left if share([w]) < 0.25]
+        rest = [w for w in left if w not in rare]
+        if rare and rest and len(rare) * 2 <= len(left) and share(rest) >= min_match_rate:
+            left = rest
+            named = [w for w in named if w not in rare] or left
+            rep.notes.append(f"few entries name {' '.join(rare)} (the site's own spelling): judged on the rest")
+
         def fits(i: Any) -> bool:
             name, text = _name_of(i), str(i).lower()
             return all(has(name, w) for w in named) and all(has(text, w) for w in left) and item_matches(i, ranges)

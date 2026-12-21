@@ -86,10 +86,32 @@ uv run python scripts/site_regress.py --set holdout --engine v2 --save /tmp/page
 uv run python scripts/extract_compare.py /tmp/pages     # v1 vs v2 on the saved pages, offline
 ```
 
-Without credentials v2 still runs steps 1–3 (the report says `llm: off`).
+Without credentials v2 still runs steps 1–3. A failed sign-in (`AuthenticationError`) turns the model off
+for the run and says so: `!! MODEL OFF ... run ant auth login` at the top and bottom of the regress report,
+and `llm: off (...)` per page.
+
+**AI mode** (`CARSTAT_AI_MODE`, `--ai` on site_regress): `onboard` (default) calls Claude only for a site
+with no successful run yet. Onboarding stores the recipe and listing address on the site profile; every
+later run uses them with no model call. `always` calls it whenever the rules fail; `off` never.
 
 Settings: `CARSTAT_EXTRACT_ENGINE` (v1|v2), `CARSTAT_EXTRACT_LLM`, `CARSTAT_LLM_MODEL`, `CARSTAT_LLM_EFFORT`,
-`CARSTAT_LLM_MAX_PAGE_CHARS`, `CARSTAT_LLM_CALLS_PER_SITE`.
+`CARSTAT_LLM_MAX_PAGE_CHARS`, `CARSTAT_LLM_CALLS_PER_SITE`, `CARSTAT_AI_MODE`.
+
+## Second holdout run fixes (no model)
+
+- **Record links, not category/filter links.** A link is an entry when its address carries an id (≥5
+  digits, hex/uuid, or a random mixed-case token). When the page links ≥6 such records, candidates whose
+  links mostly lack ids are rejected and scores are weighted by id share; site search's listing pick uses
+  the same weight (marktplaats now picks the result list, not the facet links).
+- **`links` source** (`anchored.py`): entries built from the record links themselves; the card is the
+  largest element owning one record, the title is the card text that spells the link's slug (carsales:
+  real titles, not prices or "Details").
+- **Site's own spelling.** A query word under a quarter of entries mention, while most name the rest, is
+  let off (bilbasen "VW Golf" for "Volkswagen Golf"); at most half the words.
+
+Offline on the run's saved pages, no model: v1 5/10, v2 7/10 (carsales 30/30, marktplaats 26/26, bilbasen
+30/30, subito 36/36). Not reachable without the model or a proxy: coches.net (navigation), lacentrale and
+cargurus (bot walls, need `CARSTAT_PROXY`).
 
 ## Code
 

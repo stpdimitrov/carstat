@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -34,6 +35,9 @@ class Settings(BaseSettings):
     # first, then a cached per-site recipe, then Claude (carstat.extract.v2, docs/extraction-v2.md)
     extract_engine: str = "v1"
     extract_llm: bool = True  # v2 only: let Claude read a page no structured source or recipe covers
+    # when Claude may be called (v2): "onboard" = only for a site with no successful run yet (it learns the
+    # site's recipe and listing address, later runs reuse them for free); "always"; "off"
+    ai_mode: Literal["off", "onboard", "always"] = "onboard"
     llm_model: str = "claude-haiku-5-5"
     llm_effort: str = "low"
     llm_max_page_chars: int = 60_000  # compacted page sent to the model (~15k tokens)

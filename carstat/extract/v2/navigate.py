@@ -53,12 +53,14 @@ def site_map(page_html: str | bytes, base_url: str) -> str:
     return "\n".join(lines)
 
 
-async def listing_urls(page_html: str | bytes, base_url: str, words: str) -> tuple[list[str], str | None, Any]:
+async def listing_urls(
+    page_html: str | bytes, base_url: str, words: str, profile: Any = None
+) -> tuple[list[str], str | None, Any]:
     """(addresses best first, search template or None, note) from one model call; ([], None, why) when off."""
     site = (urlsplit(base_url).hostname or "").removeprefix("www.")
-    client = llm_mod.get_llm()
+    client = llm_mod.get_llm(profile)
     if client is None:
-        return [], None, "model off"
+        return [], None, f"model off ({llm_mod.off_reason(profile) or 'turned off'})"
     if not llm_mod.budget_left(site):
         return [], None, "model budget spent"
     links = site_map(page_html, base_url)
@@ -67,7 +69,7 @@ async def listing_urls(page_html: str | bytes, base_url: str, words: str) -> tup
     try:
         picked, i, o = await client.pick_listing(links, site, words)
     except Exception as e:
-        return [], None, f"model failed: {type(e).__name__}"
+        return [], None, f"model {llm_mod.failed(e)}"
     llm_mod.record(site, i, o)
     host = urlsplit(base_url).hostname
     urls = []

@@ -357,3 +357,17 @@ async def test_profile_store_keeps_confirmations():
     await store.put(SiteProfile(domain="a.example", confirmed_routes=["browse"], skip_checks=["count"]))
     p = await store.get("a.example")
     assert p.confirmed_routes == ["browse"] and p.skip_checks == ["count"]
+
+
+def test_a_word_no_entry_spells_is_the_sites_own_abbreviation():
+    items = [{"title": f"VW Golf VII 1.{n} TSI", "price": "$ 10"} for n in range(6)]
+    items.append({"title": "VW Golf VII GTI", "text": "Volkswagen dealer, Golf GTI"})  # one dealer spells it out
+    res, rep = check(result(items), Filters(words=["volkswagen", "golf"]), min_match_rate=0.6, count_tolerance=0.15)
+    assert res.status == JobStatus.DONE and rep.ok and rep.matched == 7
+    assert any("volkswagen" in n for n in rep.notes)
+
+
+def test_no_let_off_when_every_word_is_missing():
+    items = [{"title": f"Chair {i}", "price": "$ 10"} for i in range(5)]
+    res, _ = check(result(items), Filters(words=["volkswagen", "golf"]), min_match_rate=0.6, count_tolerance=0.15)
+    assert res.status == JobStatus.NEEDS_REVIEW
