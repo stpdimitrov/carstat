@@ -6,6 +6,8 @@
 
 Proof: the year range must change the site's own count, and page 2 must hold other entries than page 1. Then 3
 searches per site, two rounds. No model is called and nothing is discovered: a search is the recipe or a failure.
+The stealth
+route and its challenge solver are never used: a site that shows a bot check fails here.
 A site passes when its proof and all 6 searches pass. The last search of each site reads every page (3 otherwise).
 """
 
@@ -21,7 +23,7 @@ from pathlib import Path
 
 from carstat.app import build_app
 from carstat.config import Settings
-from carstat.core.models import FetchRequest, JobStatus
+from carstat.core.models import FetchRequest, JobStatus, Route
 from carstat.discovery.query import parse
 from carstat.recipes import load, replay
 from carstat.recipes.run import prove
@@ -59,13 +61,15 @@ async def main() -> int:
                 print(f"{site}: no recipe")
                 continue
             first = SEARCHES[site][0][0]
-            problems = await prove(app.router, recipe, FetchRequest(site=site, query=first), parse(first))
+            problems = await prove(
+                app.router, recipe, FetchRequest(site=site, query=first, max_route=Route.BROWSER), parse(first)
+            )
             print(f"{site} proof: {'; '.join(problems) or 'ok'}", flush=True)
             ok = not problems
             for n in (1, 2):
                 for query, pages in SEARCHES[site]:
                     t = time.monotonic()
-                    req = FetchRequest(site=site, query=query, max_pages=pages)
+                    req = FetchRequest(site=site, query=query, max_pages=pages, max_route=Route.BROWSER)
                     res, _ = await replay(app.router, recipe, req, parse(query))
                     good = res.status == JobStatus.DONE
                     ok &= good

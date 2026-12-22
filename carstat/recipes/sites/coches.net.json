@@ -1,7 +1,7 @@
 {
   "domain": "coches.net",
   "version": 1,
-  "route": "stealth",
+  "route": "browser",
   "url": "https://www.coches.net/segunda-mano/?MakeIds%5B0%5D={make}&ModelIds%5B0%5D={model}",
   "ranges": {
     "year_min": "MinYear",
