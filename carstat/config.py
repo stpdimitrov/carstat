@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -49,7 +50,14 @@ class Settings(BaseSettings):
     llm_free_only: bool = False
     # tried in order when the model is rate-limited (429) or unavailable; free-only drops any non-:free id.
     # Empty with free-only on OpenRouter: openrouter/free (it picks any free model)
-    llm_fallback_models: list[str] = []
+    # (comma-separated or a JSON list)
+    llm_fallback_models: Annotated[list[str], NoDecode] = []
+
+    @field_validator("llm_fallback_models", mode="before")
+    @classmethod
+    def _models_list(cls, v: object) -> object:
+        return _split_models(v)
+
     llm_rate_limit_wait_s: float = 8.0  # one wait-and-retry per model on a 429 (Retry-After when shorter)
     llm_effort: str = "low"
     llm_max_page_chars: int = 60_000  # compacted page sent to the model (~15k tokens)
@@ -125,6 +133,17 @@ class Settings(BaseSettings):
     @property
     def adaptive_db(self) -> Path:
         return self.home / "adaptive.db"
+
+
+def _split_models(v: object) -> object:
+    if isinstance(v, str):
+        v = v.strip()
+        if v.startswith("["):
+            import json
+
+            return json.loads(v)
+        return [m.strip() for m in v.split(",") if m.strip()]
+    return v
 
 
 def get_settings() -> Settings:

@@ -103,7 +103,11 @@ aliases, so another model answers: carstat then asks for JSON in the prompt inst
 validates it with the same schema (one retry), reports the model that answered, and counts $0. Its
 recipes go through the same gate as Claude's before they are saved. OpenRouter works the same way
 (`https://openrouter.ai/api`, model `openrouter/free` or any `...:free` id); `CARSTAT_LLM_FREE_ONLY=true`
-refuses any other model id. A 429 turns the model off for the run with the reason in the report.
+refuses any other model id. Models are tried as a chain: `CARSTAT_LLM_MODEL`, then
+`CARSTAT_LLM_FALLBACK_MODELS` (comma-separated); with free-only on OpenRouter and no list, a built-in free
+chain ending in `openrouter/free`. A 429 gets one wait-and-retry, then the next model (that model rests 5
+minutes); a model that is missing, rejects the request or gives no valid JSON passes to the next. The model
+is off for the run only when every model is rate-limited.
 
 ## Second holdout run fixes (no model)
 

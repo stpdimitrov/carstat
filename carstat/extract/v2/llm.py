@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
@@ -129,6 +130,10 @@ Answer with one JSON object only, no prose and no code fence, matching this JSON
 """
 
 
+class UnusableAnswer(RuntimeError):
+    """A model answered, but not in the shape asked for."""
+
+
 def _detail(e: BaseException) -> str:
     """The provider's own words for an error (OpenRouter puts the upstream reason in metadata.raw)."""
     body = getattr(e, "body", None)
@@ -148,6 +153,16 @@ def _retry_after(e: Exception, cap: float) -> float:
     except (TypeError, ValueError):
         value = cap
     return max(0.0, min(value, cap))
+
+
+# OpenRouter's free models, tried in order (ids from its free-models list, Dec 2026); the last one lets
+# OpenRouter pick any free model. A missing or unusable model falls through to the next.
+OPENROUTER_FREE_CHAIN = (
+    "z-ai/glm-5.3:free",
+    "prime-intellect/intellect-4:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "openrouter/free",
+)
 
 
 def is_free(model: str) -> bool:
@@ -181,9 +196,10 @@ class ClaudeLLM:
         self.client = anthropic.AsyncAnthropic(max_retries=1, **kw)
         fallbacks = list(self.s.llm_fallback_models)
         if not fallbacks and self.s.llm_free_only and "openrouter.ai" in (self.s.llm_base_url or ""):
-            fallbacks = ["openrouter/free"]
+            fallbacks = list(OPENROUTER_FREE_CHAIN)
         models = [self.s.llm_model, *(m for m in fallbacks if m != self.s.llm_model)]
         self.models = [m for m in models if is_free(m)] if self.s.llm_free_only else models
+        self.cool: dict[str, float] = {}  # model -> monotonic time it may be asked again
         if not self.s.llm_base_url:
             host = urlsplit(str(self.client.base_url)).hostname or ""
             self.gateway = not host.endswith("anthropic.com")
@@ -195,7 +211,9 @@ class ClaudeLLM:
         import anthropic
 
         last: Exception | None = None
-        for model in self.models:
+        now = time.monotonic()
+        ready = [m for m in self.models if self.cool.get(m, 0) <= now] or self.models
+        for model in ready:
             for attempt in range(2):
                 try:
                     if self.gateway:
@@ -207,9 +225,18 @@ class ClaudeLLM:
                     log.warning("%s on %s (try %d): %s", type(e).__name__, model, attempt + 1, _detail(e))
                     if attempt == 0 and wait > 0:
                         await asyncio.sleep(wait)
-                except anthropic.NotFoundError as e:  # a retired free model: the next one
+                    if attempt == 1:  # still limited: skip it for a few minutes, go to the next one
+                        self.cool[model] = time.monotonic() + 300
+                except (anthropic.NotFoundError, anthropic.BadRequestError, anthropic.UnprocessableEntityError) as e:
+                    # a retired model, or one that rejects the request's format: the next one
+                    if "credit" in str(e).lower() or "billing" in str(e).lower():
+                        raise
                     last = e
-                    log.warning("model %s not found: %s", model, _detail(e))
+                    log.warning("model %s refused the request: %s", model, _detail(e))
+                    break
+                except UnusableAnswer as e:  # no valid JSON after its retry: the next model
+                    last = e
+                    log.warning("%s", e)
                     break
         assert last is not None
         raise last
@@ -250,7 +277,7 @@ class ClaudeLLM:
                 return out.model_validate_json(_json_in(text)), i, o
             except ValueError as e:
                 if attempt:
-                    raise RuntimeError(f"{resp.model} gave no valid JSON: {str(e)[:120]}") from e
+                    raise UnusableAnswer(f"{resp.model} gave no valid JSON: {str(e)[:120]}") from e
                 messages += [
                     {"role": "assistant", "content": text or "{}"},
                     {"role": "user", "content": f"That was not valid JSON for the schema ({str(e)[:300]}). JSON only."},

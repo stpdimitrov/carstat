@@ -582,3 +582,37 @@ async def test_a_rate_limited_free_model_falls_back_to_another_free_one(monkeypa
         )
         == "m upstream busy"
     )
+
+
+def test_free_model_chain_defaults_and_comma_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("anthropic")
+    monkeypatch.setenv("CARSTAT_LLM_BASE_URL", "https://openrouter.ai/api")
+    monkeypatch.setenv("CARSTAT_LLM_API_KEY", "sk-or-test")
+    monkeypatch.setenv("CARSTAT_LLM_FREE_ONLY", "true")
+    monkeypatch.setenv("CARSTAT_LLM_MODEL", "z-ai/glm-5.3:free")
+    assert llm_mod.ClaudeLLM().models == list(llm_mod.OPENROUTER_FREE_CHAIN)
+    monkeypatch.setenv("CARSTAT_LLM_FALLBACK_MODELS", "a/one:free, b/two ,c/three:free")
+    assert llm_mod.ClaudeLLM().models == ["z-ai/glm-5.3:free", "a/one:free", "c/three:free"]
+
+
+async def test_a_model_with_unusable_answers_falls_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("anthropic")
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("CARSTAT_LLM_BASE_URL", "https://openrouter.ai/api")
+    monkeypatch.setenv("CARSTAT_LLM_API_KEY", "sk-or-test")
+    monkeypatch.setenv("CARSTAT_LLM_FREE_ONLY", "true")
+    monkeypatch.setenv("CARSTAT_LLM_MODEL", "a/talker:free")
+    monkeypatch.setenv("CARSTAT_LLM_FALLBACK_MODELS", "b/json:free")
+    client = llm_mod.ClaudeLLM()
+    asked: list[str] = []
+
+    async def create(**kw: Any) -> Any:
+        asked.append(kw["model"])
+        text = "I think the best page is /used/" if kw["model"] == "a/talker:free" else '{"urls": ["/used/"]}'
+        usage = SimpleNamespace(input_tokens=1, output_tokens=1)
+        return SimpleNamespace(model=kw["model"], content=[SimpleNamespace(text=text)], usage=usage)
+
+    monkeypatch.setattr(client.client.messages, "create", create)
+    picked, _, _ = await client.pick_listing("links", "example-cars.test", "fiat panda")
+    assert picked.urls == ["/used/"] and asked == ["a/talker:free", "a/talker:free", "b/json:free"]
