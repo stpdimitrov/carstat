@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     # Storage
     database_url: str = "postgresql+psycopg://carstat:carstat@localhost:5432/carstat"
     store_raw_bodies: bool = True
+    # replay the site's recipe (carstat/recipes/sites) for site + query, where there is one; no guessing there
+    recipes: bool = False
     # Normalizer
     llm_extraction: bool = False  # pluggable LLM extractor, off by default
     # Extra schema/site-mapping plugin modules, comma-separated (read by normalize.registry at load)

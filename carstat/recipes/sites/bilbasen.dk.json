@@ -1,0 +1,81 @@
+{
+  "domain": "bilbasen.dk",
+  "version": 1,
+  "route": "http",
+  "url": "https://www.bilbasen.dk/brugt/bil/{make}/{model}?includeengroscvr=true&includeleasing=false",
+  "ranges": {
+    "year_min": "yearfrom",
+    "year_max": "yearto"
+  },
+  "paging": {
+    "param": "page",
+    "size": 30
+  },
+  "source": {
+    "kind": "script",
+    "name": "__NEXT_DATA__"
+  },
+  "items": "props.pageProps.dehydratedState.queries.*.state.data.listings",
+  "total": "props.pageProps.dehydratedState.queries.*.state.data.hits",
+  "year_slack": 1,
+  "fields": {
+    "title": "{make} {model} {variant}",
+    "url": "uri",
+    "year": "properties.firstregistrationdate.displayTextShort",
+    "price": "price.price",
+    "make": "make",
+    "model": "model",
+    "mileage": "properties.mileage.displayTextShort",
+    "fuel": "properties.fueltype.displayTextShort",
+    "location": "location.city"
+  },
+  "names": {
+    "volkswagen": {
+      "slots": {
+        "make": "vw"
+      },
+      "expect": {
+        "make": "vw"
+      },
+      "aliases": [
+        "vw"
+      ],
+      "children": {
+        "golf": {
+          "slots": {
+            "model": "ms-golf-serie"
+          },
+          "expect": {
+            "model": "golf"
+          }
+        },
+        "passat": {
+          "slots": {
+            "model": "ms-passat-serie"
+          },
+          "expect": {
+            "model": "passat"
+          }
+        }
+      }
+    },
+    "skoda": {
+      "slots": {
+        "make": "skoda"
+      },
+      "expect": {
+        "make": "skoda"
+      },
+      "children": {
+        "octavia": {
+          "slots": {
+            "model": "ms-octavia-serie"
+          },
+          "expect": {
+            "model": "octavia"
+          }
+        }
+      }
+    }
+  }
+}

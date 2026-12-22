@@ -480,6 +480,12 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
     from carstat.config import get_settings
     from carstat.quality.checks import check
 
+    if get_settings().recipes and wants_site_search(req) and req.site and req.query:
+        from carstat.recipes import load, replay
+
+        if recipe := load(req.site):  # a set-up site is replayed exactly, with its own checks: never guessed at
+            asked = merge(parse(clean_query(req.query)), req.filters)
+            return await replay(router, recipe, req, asked, cap=get_settings().max_pages_cap)
     learned: dict[str, Any] = {}
     res, url = await _search(router, req, learned)
     if res.status != JobStatus.DONE or not (wants_site_search(req) or req.filters is not None):

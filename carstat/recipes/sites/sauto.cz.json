@@ -1,0 +1,83 @@
+{
+  "domain": "sauto.cz",
+  "version": 1,
+  "route": "http",
+  "url": "https://www.sauto.cz/api/v1/items/search?category_id=838&limit=100&manufacturer_model_seo={make}:{model}",
+  "ranges": {
+    "year_min": "vehicle_age_from",
+    "year_max": "vehicle_age_to",
+    "price_min": "price_from",
+    "price_max": "price_to"
+  },
+  "paging": {
+    "param": "offset",
+    "size": 100,
+    "start": 0,
+    "step": 100
+  },
+  "source": {
+    "kind": "json"
+  },
+  "items": "results",
+  "total": "pagination.total",
+  "fields": {
+    "title": "name",
+    "url": "/osobni/detail/{manufacturer_cb.seo_name}/{model_cb.seo_name}/{id}",
+    "year": "manufacturing_date|in_operation_date",
+    "price": "price",
+    "make": "manufacturer_cb.name",
+    "model": "model_cb.name",
+    "mileage": "tachometer",
+    "fuel": "fuel_cb.name",
+    "location": "locality.municipality"
+  },
+  "names": {
+    "skoda": {
+      "slots": {
+        "make": "skoda"
+      },
+      "expect": {
+        "make": "skoda"
+      },
+      "children": {
+        "octavia": {
+          "slots": {
+            "model": "octavia"
+          },
+          "expect": {
+            "model": "octavia"
+          }
+        },
+        "fabia": {
+          "slots": {
+            "model": "fabia"
+          },
+          "expect": {
+            "model": "fabia"
+          }
+        }
+      }
+    },
+    "volkswagen": {
+      "slots": {
+        "make": "volkswagen"
+      },
+      "expect": {
+        "make": "volkswagen"
+      },
+      "aliases": [
+        "vw"
+      ],
+      "children": {
+        "golf": {
+          "slots": {
+            "model": "golf"
+          },
+          "expect": {
+            "model": "golf"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,120 @@
+"""Run a recipe: fill the address, fetch, read, check. No discovery and no model, ever.
+
+A result that fails a check comes back NEEDS_REVIEW with the reason: the recipe is broken for that site and has to
+be set up again. It never falls back to guessing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from typing import Any
+
+from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Route
+from carstat.core.router import Router
+from carstat.discovery.query import Filters
+from carstat.recipes.model import RecipeError, SiteRecipe, build_url, misfit, read_page, resolve
+
+MIN_FIT = 0.95  # share of entries that must be what was asked
+MIN_COVERAGE = 0.95  # share of the entries the fetched pages should hold (from the site's own total)
+PAGE_PAUSE_S = 1.0
+
+
+async def replay(
+    router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filters, *, cap: int = 100
+) -> tuple[FetchResult, str | None]:
+    attempts: list[Attempt] = []
+    meta: dict[str, Any] = {"recipe": f"{recipe.domain}@{recipe.version}", "route_key": f"recipe:{recipe.domain}"}
+
+    def stop(status: JobStatus, why: str) -> FetchResult:
+        reasons = {"review": {"ok": False, "reasons": [why]}} if status == JobStatus.NEEDS_REVIEW else {}
+        return FetchResult(
+            status=status, domain=recipe.domain, attempts=attempts, meta={**meta, "site_search": why, **reasons}
+        )
+
+    try:
+        slots, expect = resolve(recipe, f)
+        first_url = build_url(recipe, slots, f)
+    except RecipeError as e:
+        return stop(JobStatus.NEEDS_HUMAN, str(e)), None
+
+    seen: dict[str, dict[str, Any]] = {}
+    bad: list[str] = []
+    rows = total = 0
+    per_page = recipe.paging.size
+    last: FetchResult | None = None
+    page, pages = 1, 1
+    while page <= pages:
+        if page > 1:
+            await asyncio.sleep(PAGE_PAUSE_S)
+        res = await router.fetch(
+            req.model_copy(
+                update={
+                    "url": build_url(recipe, slots, f, page),
+                    "query": None,
+                    "start_route": Route[recipe.route.upper()],
+                    "selectors": {},
+                }
+            )
+        )
+        attempts.extend(res.attempts)
+        if res.status == JobStatus.ESCALATE:
+            return res.model_copy(update={"attempts": attempts}), None
+        if res.status != JobStatus.DONE or not res.raw:
+            return stop(res.status, f"page {page} of {first_url} could not be fetched"), first_url
+        try:
+            items, shown = read_page(recipe, res.raw)
+        except RecipeError as e:
+            return stop(JobStatus.NEEDS_REVIEW, f"page {page}: {e}"), first_url
+        last = res
+        if page == 1:
+            total = shown
+            if total == 0:
+                return stop(JobStatus.NO_DATA, f"{first_url}: the site has no results"), first_url
+            if not items:
+                return stop(JobStatus.NEEDS_REVIEW, f"the site shows {total} results but page 1 has none"), first_url
+            pages = min(math.ceil(total / per_page), req.max_pages or cap, cap)
+        rows += len(items)
+        for item in items:
+            if why := misfit(item, f, expect, recipe.year_slack):
+                bad.append(why)
+            else:
+                seen.setdefault(str(item["url"]), item)
+        page += 1
+
+    assert last is not None
+    expected = min(total, pages * per_page)
+    meta |= {"total": total, "pages": list(range(1, pages + 1)), "pages_complete": pages * per_page >= total}
+    note = f"{first_url}: {len(seen)} of {expected} expected on {pages} page(s), site total {total}, {len(bad)} misfits"
+    if (rows - len(bad)) / rows < MIN_FIT:
+        return stop(JobStatus.NEEDS_REVIEW, f"{note}: {bad[0]}"), first_url
+    if len(seen) < expected * MIN_COVERAGE - len(bad):
+        return stop(JobStatus.NEEDS_REVIEW, f"{note}: entries are missing or pages repeat"), first_url
+    return (
+        last.model_copy(
+            update={
+                "data": {"items": list(seen.values()), "source": "recipe"},
+                "attempts": attempts,
+                "meta": {**meta, "final_url": first_url, "site_search": note, "misfits": bad[:5]},
+            }
+        ),
+        first_url,
+    )
+
+
+async def prove(router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filters) -> list[str]:
+    """Setup check for a query with a range: does the site really filter and page? Problems found, [] when none."""
+    two = req.model_copy(update={"max_pages": 2})
+    narrow, _ = await replay(router, recipe, two, f)
+    if narrow.status != JobStatus.DONE:
+        return [str(narrow.meta.get("site_search"))]
+    await asyncio.sleep(PAGE_PAUSE_S)
+    wide, _ = await replay(router, recipe, req.model_copy(update={"max_pages": 1}), Filters(words=f.words, text=f.text))
+    if wide.status != JobStatus.DONE:
+        return [str(wide.meta.get("site_search"))]
+    problems = []
+    if f.has_ranges and not narrow.meta["total"] < wide.meta["total"]:
+        problems.append(f"the range does not change the site's count ({wide.meta['total']})")
+    if len(narrow.meta["pages"]) < 2:
+        problems.append("only one page: paging is not proven")
+    return problems
