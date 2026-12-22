@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     # when Claude may be called (v2): "onboard" = only for a site with no successful run yet (it learns the
     # site's recipe and listing address, later runs reuse them for free); "always"; "off"
     ai_mode: Literal["off", "onboard", "always"] = "onboard"
+    section_discovery: bool = True  # site search: find the section that lists records (/used/ among /news/)
     llm_model: str = "claude-haiku-5-5"
     # another server speaking Anthropic's Messages API (a gateway such as FreeLLMAPI: http://localhost:3001).
     # Unset: Anthropic (or ANTHROPIC_BASE_URL). A gateway's answers are read as JSON from the text, since
@@ -46,6 +47,10 @@ class Settings(BaseSettings):
     llm_api_key: str | None = None  # sent as a Bearer token to a gateway (x-api-key to Anthropic)
     # refuse any model whose id doesn't end in ":free" (OpenRouter's free models; "openrouter/free" picks one)
     llm_free_only: bool = False
+    # tried in order when the model is rate-limited (429) or unavailable; free-only drops any non-:free id.
+    # Empty with free-only on OpenRouter: openrouter/free (it picks any free model)
+    llm_fallback_models: list[str] = []
+    llm_rate_limit_wait_s: float = 8.0  # one wait-and-retry per model on a 429 (Retry-After when shorter)
     llm_effort: str = "low"
     llm_max_page_chars: int = 60_000  # compacted page sent to the model (~15k tokens)
     llm_calls_per_site: int = 6  # per process: extraction + navigation calls on one site

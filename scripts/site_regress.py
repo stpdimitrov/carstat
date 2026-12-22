@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -63,10 +64,16 @@ HOLDOUT: list[tuple[str, str]] = [
 ]
 
 
-def audit(items: list[Any], f: Any) -> tuple[list[Any], list[str]]:
+RELAX_ON_FILTERED_PAGE = os.environ.get("REGRESS_STRICT") != "1"  # REGRESS_STRICT=1 undoes the let-off below
+
+
+def audit(items: list[Any], f: Any, page_url: str | None = None) -> tuple[list[Any], list[str]]:
     """Clean entries only, judged apart from the code under test: a title that is a name (not a price or a
     label), that names the words asked (title or link; a word no entry's name uses, like a make the site
-    abbreviates, is let off), a link of its own to a page on the site, and in the asked range."""
+    abbreviates, is let off), a link of its own to a page on the site, and in the asked range.
+
+    On a page the site itself filtered to every word (/fiat/panda/), an entry may leave out the first word
+    (the make: "Panda 4x4"); it still has to name the rest ("Fiat 900" doesn't pass)."""
     from urllib.parse import unquote, urlsplit
 
     from carstat.discovery.query import Filters, item_matches
@@ -80,6 +87,12 @@ def audit(items: list[Any], f: Any) -> tuple[list[Any], list[str]]:
     words = [w for w in f.words if any(names_all(name(i), [w]) for i in dicts)]
     ranges = Filters(**{**f.model_dump(), "words": []})
     urls = [i.get("url") for i in dicts]
+    on_page = {w.lower() for w in re.findall(r"[^\W_]+", unquote(urlsplit(page_url or "").path))}
+    filtered = RELAX_ON_FILTERED_PAGE and len(words) > 1 and all(w.lower() in on_page for w in words)
+
+    def names(i: dict[str, Any]) -> bool:
+        return names_all(name(i), words) or (filtered and names_all(name(i), words[1:]))
+
     good, bad = [], []
     for i in dicts:
         t, url = str(i.get("title") or ""), str(i.get("url") or "")
@@ -87,7 +100,7 @@ def audit(items: list[Any], f: Any) -> tuple[list[Any], list[str]]:
             "no name"
             if not (t and is_title(t) and any(c.isalpha() for c in t))
             else "words"
-            if not words or not names_all(name(i), words)
+            if not words or not names(i)
             else "no link"
             if not url or INTERNAL_PATH.search(urlsplit(url).path)
             else "shared link"
@@ -112,7 +125,7 @@ def judge(res: Any, query: str) -> dict[str, Any]:
     status = res.status.value
     row: dict[str, Any] = {"status": status, "items": len(items), "pages": len(res.meta.get("pages") or []) or None}
     if status == "done" and items:
-        good, bad = audit(items, f)
+        good, bad = audit(items, f, res.meta.get("browsed_url"))
         row["matching"] = f"{len(good)}/{len(items)}"
         row["verdict"] = "ok" if not bad else "partial"
         row["sample"] = [str(i.get("title"))[:70] for i in items[:3] if isinstance(i, dict)]

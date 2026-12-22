@@ -9,6 +9,7 @@ Token use is recorded per site (USAGE) for the cost report. Tests swap the clien
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -128,6 +129,27 @@ Answer with one JSON object only, no prose and no code fence, matching this JSON
 """
 
 
+def _detail(e: BaseException) -> str:
+    """The provider's own words for an error (OpenRouter puts the upstream reason in metadata.raw)."""
+    body = getattr(e, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error") if isinstance(body.get("error"), dict) else body
+        meta = err.get("metadata") if isinstance(err, dict) else None
+        raw = meta.get("raw") if isinstance(meta, dict) else None
+        msg = err.get("message") if isinstance(err, dict) else None
+        return f"{msg or ''} {raw or ''}".strip()[:300] or str(e)[:300]
+    return str(e)[:300]
+
+
+def _retry_after(e: Exception, cap: float) -> float:
+    resp = getattr(e, "response", None)
+    try:
+        value = float(resp.headers.get("retry-after")) if resp is not None else cap
+    except (TypeError, ValueError):
+        value = cap
+    return max(0.0, min(value, cap))
+
+
 def is_free(model: str) -> bool:
     return model.endswith(":free") or model == "openrouter/free"
 
@@ -156,7 +178,12 @@ class ClaudeLLM:
         if self.s.llm_api_key:
             # gateways (OpenRouter, FreeLLMAPI) take the key as a Bearer token
             kw["auth_token" if self.gateway else "api_key"] = self.s.llm_api_key
-        self.client = anthropic.AsyncAnthropic(**kw)
+        self.client = anthropic.AsyncAnthropic(max_retries=1, **kw)
+        fallbacks = list(self.s.llm_fallback_models)
+        if not fallbacks and self.s.llm_free_only and "openrouter.ai" in (self.s.llm_base_url or ""):
+            fallbacks = ["openrouter/free"]
+        models = [self.s.llm_model, *(m for m in fallbacks if m != self.s.llm_model)]
+        self.models = [m for m in models if is_free(m)] if self.s.llm_free_only else models
         if not self.s.llm_base_url:
             host = urlsplit(str(self.client.base_url)).hostname or ""
             self.gateway = not host.endswith("anthropic.com")
@@ -164,10 +191,34 @@ class ClaudeLLM:
         self.last_model: str | None = None
 
     async def _parse(self, system: str, user: str, out: type[BaseModel], max_tokens: int) -> tuple[Any, int, int]:
-        if self.gateway:
-            return await self._parse_text(system, user, out, max_tokens)
+        """One answer, from the first model that isn't rate-limited: each gets one wait-and-retry on a 429."""
+        import anthropic
+
+        last: Exception | None = None
+        for model in self.models:
+            for attempt in range(2):
+                try:
+                    if self.gateway:
+                        return await self._parse_text(model, system, user, out, max_tokens)
+                    return await self._parse_claude(model, system, user, out, max_tokens)
+                except (anthropic.RateLimitError, anthropic.InternalServerError) as e:
+                    last = e
+                    wait = _retry_after(e, self.s.llm_rate_limit_wait_s)
+                    log.warning("%s on %s (try %d): %s", type(e).__name__, model, attempt + 1, _detail(e))
+                    if attempt == 0 and wait > 0:
+                        await asyncio.sleep(wait)
+                except anthropic.NotFoundError as e:  # a retired free model: the next one
+                    last = e
+                    log.warning("model %s not found: %s", model, _detail(e))
+                    break
+        assert last is not None
+        raise last
+
+    async def _parse_claude(
+        self, model: str, system: str, user: str, out: type[BaseModel], max_tokens: int
+    ) -> tuple[Any, int, int]:
         resp = await self.client.messages.parse(
-            model=self.s.llm_model,
+            model=model,
             max_tokens=max_tokens,
             system=system,
             output_config=cast(Any, {"effort": self.s.llm_effort}),
@@ -179,18 +230,20 @@ class ClaudeLLM:
             raise RuntimeError(f"no answer from the model ({resp.stop_reason})")
         return resp.parsed_output, resp.usage.input_tokens, resp.usage.output_tokens
 
-    async def _parse_text(self, system: str, user: str, out: type[BaseModel], max_tokens: int) -> tuple[Any, int, int]:
+    async def _parse_text(
+        self, model: str, system: str, user: str, out: type[BaseModel], max_tokens: int
+    ) -> tuple[Any, int, int]:
         """A gateway's model may not honour structured outputs: ask for JSON, validate it, one retry."""
         system = system + _JSON_ONLY + json.dumps(out.model_json_schema())
         messages: list[Any] = [{"role": "user", "content": user}]
         i = o = 0
         for attempt in range(2):
             resp = await self.client.messages.create(
-                model=self.s.llm_model, max_tokens=max_tokens, system=system, messages=messages
+                model=model, max_tokens=max_tokens, system=system, messages=messages
             )
             self.last_model = resp.model
             if self.s.llm_free_only and not is_free(str(resp.model)):
-                log.warning("free-only: %s answered for %s", resp.model, self.s.llm_model)
+                log.warning("free-only: %s answered for %s", resp.model, model)
             i, o = i + resp.usage.input_tokens, o + resp.usage.output_tokens
             text = "".join(getattr(b, "text", "") for b in resp.content)
             try:
@@ -275,7 +328,11 @@ def failed(e: BaseException) -> str:
     if name in {"AuthenticationError", "PermissionDeniedError"} or "credential" in text:
         why = f"{name}: model sign-in failed; {SIGN_IN_HINT}"
     elif name == "RateLimitError" or " 429" in f" {text}":
-        why = f"{name}: the model's rate limit is reached (free tiers allow few calls a day); try again later"
+        tried = ", ".join(getattr(_llm, "models", []) or [get_settings().llm_model])
+        why = (
+            f"{name}: rate-limited on every model tried ({tried}): {_detail(e)[:160]}; "
+            "try later or add CARSTAT_LLM_FALLBACK_MODELS"
+        )
     elif "credit balance" in text or "billing" in text or "insufficient credits" in text:
         why = f"{name}: the Anthropic account has no credit; add credit in the Claude Console (Plans & Billing)"
     else:

@@ -540,3 +540,45 @@ async def test_a_rate_limit_turns_the_model_off_with_a_reason(monkeypatch: pytes
     for _ in range(2):
         await v2.extract(CARSALES_LIKE, URL)
     assert fake.reads == 1 and "rate limit" in (llm_mod.off_reason() or "")
+
+
+async def test_a_rate_limited_free_model_falls_back_to_another_free_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    anthropic = pytest.importorskip("anthropic")
+    from types import SimpleNamespace
+
+    import httpx
+
+    monkeypatch.setenv("CARSTAT_LLM_BASE_URL", "https://openrouter.ai/api")
+    monkeypatch.setenv("CARSTAT_LLM_API_KEY", "sk-or-test")
+    monkeypatch.setenv("CARSTAT_LLM_FREE_ONLY", "true")
+    monkeypatch.setenv("CARSTAT_LLM_MODEL", "z-ai/glm-5.3:free")
+    monkeypatch.setenv("CARSTAT_LLM_FALLBACK_MODELS", '["vendor/paid-model", "qwen/qwen3:free"]')
+    monkeypatch.setenv("CARSTAT_LLM_RATE_LIMIT_WAIT_S", "0")
+    client = llm_mod.ClaudeLLM()
+    assert client.models == ["z-ai/glm-5.3:free", "qwen/qwen3:free"]  # the paid one is never called
+    asked: list[str] = []
+
+    async def create(**kw: Any) -> Any:
+        asked.append(kw["model"])
+        if kw["model"] == "z-ai/glm-5.3:free":
+            req = httpx.Request("POST", "https://openrouter.ai/api/v1/messages")
+            resp = httpx.Response(429, request=req)
+            body = {"error": {"message": "Provider returned error", "metadata": {"raw": "upstream busy"}}}
+            raise anthropic.RateLimitError("429", response=resp, body=body)
+        text = '{"urls": ["/used/"], "template": null}'
+        usage = SimpleNamespace(input_tokens=10, output_tokens=5)
+        return SimpleNamespace(model=kw["model"], content=[SimpleNamespace(text=text)], usage=usage)
+
+    monkeypatch.setattr(client.client.messages, "create", create)
+    picked, _, _ = await client.pick_listing("links", "example-cars.test", "fiat panda")
+    assert picked.urls == ["/used/"] and asked == ["z-ai/glm-5.3:free", "z-ai/glm-5.3:free", "qwen/qwen3:free"]
+    assert (
+        llm_mod._detail(
+            anthropic.RateLimitError(
+                "429",
+                response=httpx.Response(429, request=httpx.Request("GET", "https://x")),
+                body={"error": {"message": "m", "metadata": {"raw": "upstream busy"}}},
+            )
+        )
+        == "m upstream busy"
+    )

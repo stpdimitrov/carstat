@@ -547,6 +547,41 @@ def _listing(res: FetchResult, url: str, home: FetchResult | None, min_items: in
     return len(items) >= 3 or not (res.raw and _WALL.search(res.raw[:400_000]))
 
 
+def top_sections(page: str | bytes, base_url: str, limit: int = 6) -> list[str]:
+    """The home page's one-segment section links (/used-cars/, /news/, /renting), page order, no utility."""
+    try:
+        doc = lxml_html.fromstring(decode_html(page))
+    except (ValueError, etree.ParserError):
+        return []
+    host = urlsplit(base_url).hostname
+    out: list[str] = []
+    for a in doc.iter("a"):
+        url = urljoin(base_url, (a.get("href") or "").strip()).split("#")[0].split("?")[0]
+        u = urlsplit(url)
+        segs = [p for p in u.path.split("/") if p]
+        if u.hostname != host or len(segs) != 1 or is_utility(segs) or _DETAIL_ID.search(u.path) or url in out:
+            continue
+        out.append(url)
+    return out[:limit]
+
+
+def record_links(page: str | bytes, base_url: str) -> int:
+    """How many distinct same-site links to single records (an id in the address) the page has."""
+    from carstat.extract.v2.validate import has_entry_id
+
+    try:
+        doc = lxml_html.fromstring(decode_html(page))
+    except (ValueError, etree.ParserError):
+        return 0
+    host = urlsplit(base_url).hostname
+    found = set()
+    for a in doc.iter("a"):
+        url = urljoin(base_url, (a.get("href") or "").strip()).split("#")[0]
+        if urlsplit(url).hostname == host and has_entry_id(url):
+            found.add(url)
+    return len(found)
+
+
 def guess_paths(page: str | bytes, base_url: str, words: list[str], limit: int = 3) -> list[str]:
     """Listing URLs built the way the site builds its own: <section>/<word>/<word> (e.g. /shop/acme/550).
 
@@ -730,6 +765,47 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             route["route_key"] = f"typed:{page_url}"
         return await finish(res, final, f"typed into the search box on {page_url}: {final}", set(f.words))
 
+    async def via_sections(h: FetchResult, base: str) -> tuple[FetchResult, str | None] | None:
+        best: tuple[int, str, FetchResult] | None = None
+        for url in top_sections(h.raw or b"", base):
+            res = await fetch_page(page_req.model_copy(update={"url": url}))
+            if res.status == JobStatus.ESCALATE:
+                continue
+            final = str(res.meta.get("final_url") or url)
+            n = record_links(res.raw or b"", final) if res.status == JobStatus.DONE else 0
+            if n >= 6 and (best is None or n > best[0]):
+                best = (n, final, res)
+        if best is None:
+            return None
+        _, sec_url, sec = best
+        want = f.words
+        slug = "/".join(quote_plus(w) for w in (translit(w) for w in _tokens(words)))
+        sec_path = urlsplit(sec_url).path.strip("/")
+        tries = [u for u, _ in find_query_links(sec.raw or b"", sec_url, words)[:2]]
+        tries += [f"https://{domain}/{sec_path}/{slug}/", f"https://{domain}/{slug}/{sec_path}/"]
+        seen: set[str] = set()
+        for depth in range(2):
+            nxt: list[str] = []
+            for url in tries:
+                if url in seen:
+                    continue
+                seen.add(url)
+                res = await fetch_page(page_req.model_copy(update={"url": url}))
+                if res.status != JobStatus.DONE:
+                    continue
+                final = str(res.meta.get("final_url") or url)
+                items = _items_of(res) or []
+                if _listing(res, url, home, 3) and _mostly_named(
+                    sum(item_matches(i, Filters(words=want)) for i in items), len(items)
+                ):
+                    route.update(route_key="browse", browsed_url=final)
+                    return await finish(res, final, f"listing section {sec_url} -> {final}", set(want))
+                if depth == 0:  # a make page: its links to the model
+                    nxt += [u for u, hit in find_query_links(res.raw or b"", final, words)[:2] if len(hit) > 1]
+            tries = nxt
+        notes.append(f"the records section {sec_url} had no page naming {' '.join(_tokens(words))}")
+        return None
+
     async def get_home() -> FetchResult:
         nonlocal home
         if home is None:
@@ -871,9 +947,14 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                     f"narrower page {deeper} not used ({res.status.value}, {n_items} items, {named(res)} name "
                     f"{' '.join(f.words)}; {named(page)} on the browsed page)"
                 )
+        # a page reached by every word but the first (the broad one, a make: "Volkswagen Golf" -> /vw/golf/)
+        # stands for it too: the site spells it its own way ("VW"); the checks judge it on the rest
+        toks = _tokens(words)
+        broad_only = len(toks) > 1 and remaining == {toks[0]}
         if (
             used is not None
             and remaining
+            and not broad_only
             and not _mostly_named(named_left(page, remaining), len(_items_of(page) or []))
         ):
             # The browsed page stands for some words only, and few of its entries name the rest (a make's page
@@ -928,6 +1009,12 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                 learned.update(search_url=tpl, search_url_unusable=False)
                 route |= {"route_key": f"search_url:{tpl}", "browsed_url": url}
                 return await finish(res, url, f"listing {url}", set(f.words))
+
+        # -- 4b. the section of the site that lists records (/used-cars/ among /news/, /finder/, /renting):
+        # the one whose page links the most single records; there, the links naming the words, two levels
+        # deep (make, then model), or the section path with the words around it
+        if get_settings().section_discovery and (got := await via_sections(h, base)):
+            return got
 
         # -- 5. the site's search box, typed into in a browser (a box the page's script builds or submits)
         if got := await via_box(str(h.meta.get("final_url") or f"https://{domain}/")):
