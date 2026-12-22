@@ -103,6 +103,9 @@ async def _ask_llm(
 ) -> tuple[Verdict | None, dict[str, Any]]:
     site = _site(base_url)
     info: dict[str, Any] = {}
+    if urlsplit(base_url).path.strip("/") == "" and not urlsplit(base_url).query:
+        info["llm"] = "not asked: a front page is for navigation, not a listing"
+        return None, info
     client = llm_mod.get_llm(profile)
     if client is None or not llm_mod.budget_left(site):
         info["llm"] = f"off ({llm_mod.off_reason(profile) or 'turned off'})" if client is None else "budget spent"

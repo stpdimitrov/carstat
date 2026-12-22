@@ -779,30 +779,49 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
             return None
         _, sec_url, sec = best
         want = f.words
-        slug = "/".join(quote_plus(w) for w in (translit(w) for w in _tokens(words)))
+        toks = _tokens(words)
+        full = set(toks)
+        slug = "/".join(quote_plus(translit(w)) for w in toks)
         sec_path = urlsplit(sec_url).path.strip("/")
-        tries = [u for u, _ in find_query_links(sec.raw or b"", sec_url, words)[:2]]
-        tries += [f"https://{domain}/{sec_path}/{slug}/", f"https://{domain}/{slug}/{sec_path}/"]
+        queue: list[tuple[str, set[str]]] = list(find_query_links(sec.raw or b"", sec_url, words)[:3])
+        queue += [(f"https://{domain}/{sec_path}/{slug}/", full), (f"https://{domain}/{slug}/{sec_path}/", full)]
         seen: set[str] = set()
+        partial: tuple[int, str, FetchResult] | None = None  # the best page that names only some words
         for depth in range(2):
-            nxt: list[str] = []
-            for url in tries:
+            nxt: list[tuple[str, set[str]]] = []
+            for url, hit in queue:
                 if url in seen:
                     continue
                 seen.add(url)
                 res = await fetch_page(page_req.model_copy(update={"url": url}))
-                if res.status != JobStatus.DONE:
+                if res.status != JobStatus.DONE or not _listing(res, url, home, 3):
                     continue
                 final = str(res.meta.get("final_url") or url)
                 items = _items_of(res) or []
-                if _listing(res, url, home, 3) and _mostly_named(
-                    sum(item_matches(i, Filters(words=want)) for i in items), len(items)
-                ):
+                n = sum(item_matches(i, Filters(words=want)) for i in items)
+                if hit >= full and _mostly_named(n, len(items)):
                     route.update(route_key="browse", browsed_url=final)
                     return await finish(res, final, f"listing section {sec_url} -> {final}", set(want))
-                if depth == 0:  # a make page: its links to the model
-                    nxt += [u for u, hit in find_query_links(res.raw or b"", final, words)[:2] if len(hit) > 1]
-            tries = nxt
+                if n and (partial is None or n > partial[0]):
+                    partial = (n, final, res)
+                if depth == 0 and not hit >= full:
+                    # a make's page (/acme/used/): its links naming the rest, and the site's own path with the
+                    # missing words put after the word it stands for (/acme/550/used/)
+                    nxt += [
+                        (u, h | hit) for u, h in find_query_links(res.raw or b"", final, words)[:3] if h | hit >= full
+                    ]
+                    segs = [p for p in urlsplit(final).path.split("/") if p]
+                    missing = [quote_plus(translit(w)) for w in toks if w not in hit]
+                    for k, seg in enumerate(segs):
+                        if any(_named(w, {seg.lower()}) for w in hit):
+                            path = "/".join([*segs[: k + 1], *missing, *segs[k + 1 :]])
+                            nxt.append((f"https://{domain}/{path}/", full))
+                            break
+            queue = nxt
+        if partial is not None:  # a page for some of the words: narrowed to the entries naming the rest
+            _, final, res = partial
+            route.update(route_key="browse", browsed_url=final)
+            return await finish(res, final, f"listing section {sec_url} -> {final} (narrowed)", set(want))
         notes.append(f"the records section {sec_url} had no page naming {' '.join(_tokens(words))}")
         return None
 
@@ -947,14 +966,9 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
                     f"narrower page {deeper} not used ({res.status.value}, {n_items} items, {named(res)} name "
                     f"{' '.join(f.words)}; {named(page)} on the browsed page)"
                 )
-        # a page reached by every word but the first (the broad one, a make: "Volkswagen Golf" -> /vw/golf/)
-        # stands for it too: the site spells it its own way ("VW"); the checks judge it on the rest
-        toks = _tokens(words)
-        broad_only = len(toks) > 1 and remaining == {toks[0]}
         if (
             used is not None
             and remaining
-            and not broad_only
             and not _mostly_named(named_left(page, remaining), len(_items_of(page) or []))
         ):
             # The browsed page stands for some words only, and few of its entries name the rest (a make's page

@@ -111,6 +111,19 @@ def _labels(items: list[dict[str, Any]]) -> set[str]:
     return out
 
 
+_REDIRECT_SEG = {"url", "redirect", "redir", "click", "clk", "out", "go", "track", "aclk"}
+_REDIRECT_KEYS = {"url", "u", "dest", "destination", "target", "redirect", "to"}
+
+
+def _redirect(parts: Any, page_host: str | None) -> bool:
+    """An ad or tracking hop (ads.site.com/x/url/<token>, /out?url=...) rather than the entry's own page."""
+    host = (parts.hostname or "").removeprefix("www.")
+    other_host = host != (page_host or "").removeprefix("www.")
+    segs = {s.lower() for s in parts.path.split("/") if s}
+    keys = {k.lower() for k, _ in parse_qsl(parts.query)}
+    return (other_host and bool(segs & _REDIRECT_SEG)) or bool(keys & _REDIRECT_KEYS and segs & _REDIRECT_SEG)
+
+
 def entry_problem(item: dict[str, Any], base_url: str, labels: set[str]) -> str | None:
     title = str(item.get("title") or "").strip()
     if not title or len(title) < 3 or not any(c.isalpha() for c in title) or not is_title(title):
@@ -125,6 +138,8 @@ def entry_problem(item: dict[str, Any], base_url: str, labels: set[str]) -> str 
         return "link off site"
     if INTERNAL_PATH.search(parts.path) or _ASSET.search(parts.path) or _MODAL.search(parts.path):
         return "link not a page"
+    if _redirect(parts, urlsplit(base_url).hostname):
+        return "redirect link"
     segs = [s for s in parts.path.split("/") if s]
     if not segs or is_utility(segs[:2]):
         return "link not an entry"
