@@ -14,7 +14,7 @@ from typing import Any
 from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Route
 from carstat.core.router import Router
 from carstat.discovery.query import Filters
-from carstat.recipes.model import RecipeError, SiteRecipe, build_url, misfit, read_page, resolve
+from carstat.recipes.model import RecipeError, SiteRecipe, build_url, misfit, page_on, read_page, resolve
 from carstat.recipes.names import complete
 
 MIN_FIT = 0.95  # share of entries that must be what was asked
@@ -47,6 +47,7 @@ async def replay(
     rows = total = 0
     per_page = recipe.paging.size
     last: FetchResult | None = None
+    landed = ""
     page, pages = 1, 1
     while page <= pages:
         if page > 1:
@@ -54,7 +55,7 @@ async def replay(
         res = await router.fetch(
             req.model_copy(
                 update={
-                    "url": build_url(recipe, slots, f, page),
+                    "url": page_on(recipe, landed, page) if landed else build_url(recipe, slots, f, page),
                     "query": None,
                     "start_route": Route[recipe.route.upper()],
                     "selectors": {},
@@ -82,6 +83,8 @@ async def replay(
             slots, expect, first_url = *ways[0], urls[0]
             continue
         last = res
+        if page == 1 and recipe.paging.landed:
+            landed = str(res.meta.get("final_url") or first_url)
         if page == 1:
             total = shown
             if total == 0:

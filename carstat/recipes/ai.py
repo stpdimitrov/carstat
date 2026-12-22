@@ -30,6 +30,16 @@ def is_free(model: str) -> bool:
     return model.endswith(":free") or model == "openrouter/free"
 
 
+def _reason(data: object) -> str:
+    """The server's own words: which limit was hit matters (a minute's or the day's)."""
+    err = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(err, dict):
+        return ""
+    meta = err.get("metadata")
+    raw = meta.get("raw") if isinstance(meta, dict) else None
+    return " ".join(f"{err.get('message') or ''} {raw or ''}".split())[:200]
+
+
 @dataclass
 class Usage:
     calls: int = 0
@@ -83,7 +93,7 @@ class MessagesAI:
                     self.usage.models.add(str(data.get("model") or model))
                     self.models = [model, *(m for m in self.models if m != model)]  # stay with what works
                     return text
-                why[model] = f"HTTP {r.status_code}" if r.status_code != 200 else "empty answer"
+                why[model] = f"HTTP {r.status_code} {_reason(data)}".strip() if r.status_code != 200 else "empty answer"
                 log.warning("model %s: %s", model, why[model])
                 if r.status_code in (400, 404, 422):  # retired, or it can't take this request
                     models.remove(model)

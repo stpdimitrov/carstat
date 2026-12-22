@@ -18,12 +18,13 @@ from urllib.parse import urljoin, urlsplit
 
 from pydantic import ValidationError
 
+from carstat.adapters.scrapling.fetchers import landed_elsewhere
 from carstat.core.models import FetchRequest, FetchResult, JobStatus, Route
 from carstat.core.router import Router
 from carstat.discovery.query import Filters, parse
 from carstat.recipes import run
 from carstat.recipes.ai import AI, AIError, Message
-from carstat.recipes.model import RecipeError, SiteRecipe, load, read_page, save
+from carstat.recipes.model import RecipeError, SiteRecipe, load, norm, read_page, save
 from carstat.recipes.names import complete
 from carstat.recipes.observe import describe, grep, script_addresses
 
@@ -42,6 +43,7 @@ class _Session:
         self.router, self.site = router, site
         self.seen: dict[tuple[str | None, Route | None], FetchResult] = {}
         self.last: tuple[str, FetchResult] | None = None
+        self.moved = False  # an address asked for landed on another one
 
     def own(self, url: str) -> bool:
         parts = urlsplit(url)
@@ -61,6 +63,8 @@ class _Session:
                 self.last = (req.url, res)
                 return res
             self.seen[key] = res
+            final = str(res.meta.get("final_url") or req.url)
+            self.moved |= landed_elsewhere(req.url, final)
         self.last = (req.url, self.seen[key])
         return self.seen[key]
 
@@ -182,7 +186,14 @@ class Learner:
         first, *others = [(q, parse(q)) for q in self.queries]
         req = self._req()
         recipe = await complete(router, recipe, req, first[1])
-        if problems := await run.prove(router, recipe, req, first[1]):
+        problems = await run.prove(router, recipe, req, first[1])
+        if (
+            any("pages repeat" in p for p in problems) and self.net.moved
+        ):  # the site keeps a search under its own address
+            moved = recipe.model_copy(update={"paging": recipe.paging.model_copy(update={"landed": True})})
+            if not (again := await run.prove(router, moved, req, first[1])):
+                recipe, problems = moved, again
+        if problems or (problems := await self._links(recipe, first[1])):
             return recipe, [f"'{first[0]}': {p}" for p in problems]
         if "price_max" in recipe.ranges and (why := await self._price(recipe, first[1])):
             return recipe, [why]
@@ -192,6 +203,24 @@ class Learner:
             if res.status != JobStatus.DONE:
                 return recipe, [f"'{query}': {res.meta.get('site_search')}"]
         return recipe, []
+
+    async def _links(self, recipe: SiteRecipe, f: Filters) -> list[str]:
+        """The entries' links have to be their own pages: different ones, and one opened to see it is that entry."""
+        router: Any = self.net
+        res, _ = await run.replay(router, recipe, self._req(max_pages=1), f)
+        items = res.data["items"] if isinstance(res.data, dict) else []
+        if not items:
+            return ["no entries to test the links with"]
+        url, title = str(items[0]["url"]), str(items[0]["title"])
+        if not self.net.own(url):
+            return [f"fields.url gives {url}, which is not on {self.site}"]
+        for route in (Route.HTTP, Route.BROWSER):
+            page = await self.net.fetch(self._req(url, start_route=route))
+            text = f" {norm(page.raw.decode('utf-8', 'replace'))} " if page.raw else ""
+            words = norm(title).split()
+            if page.status == JobStatus.DONE and sum(f" {w} " in text for w in words) >= len(words) * 0.6:
+                return []
+        return [f"fields.url gives {url}, which does not open the page of '{title}'"]
 
     async def _price(self, recipe: SiteRecipe, f: Filters) -> str | None:
         """A price range has to change the count too: take the middle price of what the search shows."""

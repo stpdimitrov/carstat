@@ -1,6 +1,6 @@
 """Live check of the automatic setup on sites the code has never seen. Needs the model settings (CARSTAT_LLM_*).
 
-    uv run python scripts/recipe_learn_live.py                       # all five, two at a time
+    uv run python scripts/recipe_learn_live.py                       # all five, one at a time
     uv run python scripts/recipe_learn_live.py donedeal.ie           # one site
     uv run python scripts/recipe_learn_live.py --home /tmp/learned   # where recipes are kept
 
@@ -73,7 +73,7 @@ async def main() -> int:
     a = ap.parse_args()
     home = a.home or Path(tempfile.mkdtemp(prefix="carstat-learned-"))
     settings = Settings(home=home, apianything_enabled=False)
-    gate = asyncio.Semaphore(2)  # free models allow few calls a minute
+    gate = asyncio.Semaphore(1)  # free models allow few calls: finish one site before the next
     async with build_app(settings, use_db=False) as app:
 
         async def run(site: str) -> bool:

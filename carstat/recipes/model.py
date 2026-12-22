@@ -12,7 +12,7 @@ import re
 import unicodedata
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -25,6 +25,7 @@ SITES = Path(__file__).parent / "sites"
 SPELLINGS = Path(__file__).parent / "spellings.json"  # groups of names that mean the same
 RANGES = ("year_min", "year_max", "price_min", "price_max")
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_URL_SAFE = "%/:=&?~#+!$,;'@()*[]"
 _SLOT = re.compile(r"\{([^{}]+)\}")
 
 
@@ -50,6 +51,7 @@ class Paging(_Strict):
     size: int  # entries per page (a page may add a few promoted ones)
     start: int = 1  # the value of page 1
     step: int = 1
+    landed: bool = False  # the site moves a search to an address of its own; later pages go on that one
 
 
 class Source(_Strict):
@@ -88,7 +90,8 @@ class SiteRecipe(_Strict):
     # Data sources: dotted paths, "*" steps into any key or index. html: CSS selectors.
     items: str  # the entries
     total: str  # the site's own result count
-    # field -> path, "a|b" (first with a value) or "text {path}"; html: "css@attribute", "css", "@attribute"
+    # field -> path, "a|b" (first with a value) or a template such as "/ad/{id}"
+    # html: "css@attribute", "css", "@attribute"
     fields: dict[str, str]
     year_slack: int = 0  # the site filters on model year but shows the registration date
     # What fills the {slots}: names the site lists with its own ids, or the words themselves joined by `slug`
@@ -208,6 +211,14 @@ def build_url(recipe: SiteRecipe, slots: dict[str, str], f: Filters, page: int =
     return url + (("&" if "?" in url else "?") + urlencode(params) if params else "")
 
 
+def page_on(recipe: SiteRecipe, landed: str, page: int) -> str:
+    """Page `page` of a search the site moved to an address of its own."""
+    parts = urlsplit(landed)
+    q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != recipe.paging.param]
+    q.append((recipe.paging.param, str(recipe.paging.start + (page - 1) * recipe.paging.step)))
+    return parts._replace(query=urlencode(q), fragment="").geturl()
+
+
 def page_data(source: Source, body: bytes) -> Any:
     text = body.decode("utf-8", "replace")
     try:
@@ -300,6 +311,7 @@ def dig(data: Any, path: str) -> Any:
 
 def _value(row: Any, spec: str) -> Any:
     if "{" in spec:
+        spec = spec.removeprefix("text ")
         parts = {p: dig(row, p) for p in _SLOT.findall(spec)}
         if any(v in (None, "") for v in parts.values()):
             return None
@@ -324,7 +336,7 @@ def read_page(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], in
         raise RecipeError(f"the page no longer shows its total at '{recipe.total}'")
     for item in out:
         if "url" in item:
-            item["url"] = urljoin(f"https://www.{recipe.domain}/", str(item["url"]))
+            item["url"] = quote(urljoin(f"https://www.{recipe.domain}/", str(item["url"]).strip()), safe=_URL_SAFE)
         if "year" in item:
             m = _YEAR.search(str(item["year"]))
             item["year"] = int(m.group(0)) if m else None

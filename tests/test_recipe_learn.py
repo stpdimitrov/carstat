@@ -1,7 +1,7 @@
 """Setting up a new site: the model is scripted here; what matters is what the code accepts and refuses."""
 
 import json
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 import pytest
@@ -14,7 +14,7 @@ from carstat.recipes import ai as ai_module
 from carstat.recipes import load, replay
 from carstat.recipes.ai import AIError, MessagesAI
 from carstat.recipes.learn import learn
-from carstat.recipes.model import SiteRecipe, resolve
+from carstat.recipes.model import SiteRecipe, read_page, resolve
 from carstat.recipes.observe import describe, grep
 
 QUERIES = ["Skoda Octavia from 2018 to 2022", "VW Golf from 2018 to 2022", "Land Rover Defender from 2018 to 2022"]
@@ -33,8 +33,8 @@ class Shop:
 
     route = Route.HTTP
 
-    def __init__(self, ids=False):
-        self.log, self.ids = [], ids
+    def __init__(self, ids=False, moves=False):
+        self.log, self.ids, self.moves = [], ids, moves
 
     def skip_reason(self, req, profile):
         return None
@@ -53,11 +53,17 @@ class Shop:
 
     async def run(self, req, profile):
         self.log.append(req.url)
+        final = req.url
         parts = urlsplit(req.url)
         q = parse_qs(parts.query)
         path = tuple(p for p in parts.path.split("/") if p)
         if not path:
             body = '<h1>Cars</h1><a href="/cars/skoda/octavia">Skoda Octavia</a><script src="/app.js"></script>'
+        elif path[0] == "ad":
+            name = {"Š": "Škoda Octavia", "V": "Volkswagen Golf", "L": "Land Rover Defender"}[unquote(path[1])[0]]
+            body = f"<h1>{name} 1.5</h1>"
+        elif path == ("found", "17"):
+            body = self.cards(*self.kept[0], {**self.kept[1], "p": q.get("p", ["1"])})
         elif self.ids and path == ("names",):
             made = q.get("make", [""])[0]
             opts = [("7", "Octavia (300)")] if made == "93" else [("93", "Škoda"), ("5", "Volkswagen")]
@@ -65,12 +71,15 @@ class Shop:
             body = f'<select name="{kind}">' + "".join(f'<option value="{v}">{t}</option>' for v, t in opts)
         elif self.ids and q.get("make") == ["93"] and q.get("model") == ["7"]:
             body = self.cards("Škoda Octavia", q)
+        elif path[1:] in STOCK and self.moves and "from" in q:  # every search is kept under one address
+            self.kept = ((STOCK[path[1:]],), q)
+            body, final = self.cards(STOCK[path[1:]], {**q, "p": ["1"]}), "https://www.cars.example/found/17"
         elif path[1:] in STOCK:
             body = self.cards(STOCK[path[1:]], q)
         else:
             return AdapterResult(outcome=Outcome.EMPTY, status_code=404, final_url=req.url, raw=b"gone")
         body = f"<html><body>{body}</body></html>"
-        return AdapterResult(outcome=Outcome.OK, status_code=200, final_url=req.url, raw=body.encode())
+        return AdapterResult(outcome=Outcome.OK, status_code=200, final_url=final, raw=body.encode())
 
 
 GOOD = {
@@ -145,12 +154,29 @@ async def test_a_site_is_set_up_and_then_searched_without_the_model(tmp_path):
         ({"slug": None}, "exactly one of"),
         ({"route": "stealth"}, 'route is "http" or "browser"'),
         ({"surprise": 1}, "not valid"),
+        ({"fields": {**GOOD["fields"], "url": ".price"}}, "does not open the page of"),
     ],
 )
 async def test_a_wrong_recipe_is_refused_with_the_reason_and_can_be_fixed(tmp_path, change, says):
     got, model, _shop, _router = await setup(tmp_path, submit(**change), submit())
     assert says in model.told[1]
     assert got.recipe is not None and got.path == tmp_path / "recipes" / "cars.example.json"
+
+
+async def test_a_site_that_moves_a_search_to_its_own_address_is_paged_there(tmp_path):
+    got, _model, _shop, _router = await setup(tmp_path, submit(), shop=Shop(moves=True), queries=QUERIES[:1])
+    assert got.recipe is not None, got.steps
+    assert got.recipe.paging.landed
+
+
+def test_links_are_clean_addresses():
+    source = {"kind": "json"}
+    fields = {"title": "t", "url": "text https://cars.example/{id}/{t}", "year": "y"}
+    recipe = SiteRecipe.model_validate(
+        {**GOOD, "domain": "cars.example", "version": 1, "source": source, "items": "e", "total": "n", "fields": fields}
+    )
+    body = json.dumps({"n": 1, "e": [{"t": "Ford Focus", "id": 7, "y": 2018}]}).encode()
+    assert read_page(recipe, body)[0][0]["url"] == "https://cars.example/7/Ford%20Focus"
 
 
 async def test_nothing_is_saved_when_no_recipe_passes(tmp_path):
