@@ -280,6 +280,46 @@ def apikey_revoke(key_id: int) -> None:
     sys.exit(0 if ok else 1)
 
 
+# ---- recipe: set up a site once, then search it without a model ----------------------------------------
+
+
+@main.group()
+def recipe() -> None:
+    """Site recipes: how one site is searched and read."""
+
+
+@recipe.command("learn")
+@click.argument("site")
+@click.option("-q", "--query", "queries", multiple=True, required=True, help="A test search; give 3 different ones.")
+@click.option("--steps", default=16, show_default=True, help="Most answers the model may give.")
+def recipe_learn(site: str, queries: tuple[str, ...], steps: int) -> None:
+    """Let the model set up SITE and keep the recipe if every test search passes on the live site.
+
+    The first query needs a year range that fills more than one page ("Skoda Octavia from 2018 to 2022").
+    """
+    from carstat.recipes.ai import AIError, MessagesAI
+    from carstat.recipes.learn import learn
+
+    async def go() -> bool:
+        s = get_settings()
+        ai = MessagesAI(s)
+        try:
+            async with build_app(use_db=False) as app:
+                got = await learn(app.router, ai, site, queries, s.home, max_steps=steps)
+        finally:
+            await ai.aclose()
+        for line in got.steps:
+            click.echo(line)
+        click.echo(f"saved {got.path}" if got.recipe else f"no recipe: {got.why}")
+        return got.recipe is not None
+
+    try:
+        ok = asyncio.run(go())
+    except AIError as e:
+        raise click.ClickException(str(e)) from e
+    sys.exit(0 if ok else 1)
+
+
 # ---- review: held jobs (needs_review) -----------------------------------------------------------------
 
 

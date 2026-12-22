@@ -1,0 +1,270 @@
+"""Setting up a new site: the model is scripted here; what matters is what the code accepts and refuses."""
+
+import json
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+
+from carstat.config import Settings
+from carstat.core.models import AdapterResult, FetchRequest, JobStatus, Outcome, Route
+from carstat.core.router import MemoryProfileStore, Router
+from carstat.discovery.query import parse
+from carstat.recipes import ai as ai_module
+from carstat.recipes import load, replay
+from carstat.recipes.ai import AIError, MessagesAI
+from carstat.recipes.learn import learn
+from carstat.recipes.model import SiteRecipe, resolve
+from carstat.recipes.observe import describe, grep
+
+QUERIES = ["Skoda Octavia from 2018 to 2022", "VW Golf from 2018 to 2022", "Land Rover Defender from 2018 to 2022"]
+STOCK = {("skoda", "octavia"): "Škoda Octavia", ("volkswagen", "golf"): "Volkswagen Golf"}
+STOCK[("land-rover", "defender")] = "Land Rover Defender"
+
+
+@pytest.fixture(autouse=True)
+def _no_pause(monkeypatch):
+    monkeypatch.setattr("carstat.recipes.run.PAGE_PAUSE_S", 0)
+    monkeypatch.setattr(ai_module, "WAITS_S", (0, 0))
+
+
+class Shop:
+    """cars.example: /cars/<make>/<model>?from=&to=&max=&p=, entries only as HTML; an unknown name is a 404."""
+
+    route = Route.HTTP
+
+    def __init__(self, ids=False):
+        self.log, self.ids = [], ids
+
+    def skip_reason(self, req, profile):
+        return None
+
+    def cards(self, name, q):
+        lo, hi, cap = (int(q.get(k, [d])[0]) for k, d in (("from", 0), ("to", 9999), ("max", 10**9)))
+        cars = [(i, 2010 + i % 15, 5000 + 100 * i) for i in range(300)]
+        cars = [c for c in cars if lo <= c[1] <= hi and c[2] <= cap]
+        at = (int(q.get("p", ["1"])[0]) - 1) * 20
+        cards = "".join(
+            f'<article class="card big"><a href="/ad/{name[:3]}{i}"><h3>{name} 1.5</h3></a>'
+            f'<span class="y">{y}</span><span class="km">12 000 km</span><b class="price">{p:,} €</b></article>'
+            for i, y, p in cars[at : at + 20]
+        )
+        return f'<h1 class="count">{len(cars):,} {name} for sale</h1>{cards}<a href="?p=2">2</a>'
+
+    async def run(self, req, profile):
+        self.log.append(req.url)
+        parts = urlsplit(req.url)
+        q = parse_qs(parts.query)
+        path = tuple(p for p in parts.path.split("/") if p)
+        if not path:
+            body = '<h1>Cars</h1><a href="/cars/skoda/octavia">Skoda Octavia</a><script src="/app.js"></script>'
+        elif self.ids and path == ("names",):
+            made = q.get("make", [""])[0]
+            opts = [("7", "Octavia (300)")] if made == "93" else [("93", "Škoda"), ("5", "Volkswagen")]
+            kind = "model" if made else "make"
+            body = f'<select name="{kind}">' + "".join(f'<option value="{v}">{t}</option>' for v, t in opts)
+        elif self.ids and q.get("make") == ["93"] and q.get("model") == ["7"]:
+            body = self.cards("Škoda Octavia", q)
+        elif path[1:] in STOCK:
+            body = self.cards(STOCK[path[1:]], q)
+        else:
+            return AdapterResult(outcome=Outcome.EMPTY, status_code=404, final_url=req.url, raw=b"gone")
+        body = f"<html><body>{body}</body></html>"
+        return AdapterResult(outcome=Outcome.OK, status_code=200, final_url=req.url, raw=body.encode())
+
+
+GOOD = {
+    "route": "http",
+    "url": "https://cars.example/cars/{make}/{model}",
+    "slug": "-",
+    "ranges": {"year_min": "from", "year_max": "to", "price_max": "max"},
+    "paging": {"param": "p", "size": 20},
+    "source": {"kind": "html"},
+    "items": "article.card",
+    "total": "h1.count",
+    "fields": {"title": "h3", "url": "a@href", "year": ".y", "price": ".price"},
+}
+
+
+class Script:
+    """A model that says the given lines and keeps what it was told."""
+
+    def __init__(self, *steps):
+        self.steps, self.told = list(steps), []
+
+    async def ask(self, system, messages):
+        self.told.append(messages[-1]["content"])
+        step = self.steps.pop(0)
+        return step if isinstance(step, str) else json.dumps(step)
+
+
+async def setup(tmp_path, *steps, shop=None, queries=QUERIES, code="x.minYear='from'", **kw):
+    shop, model = shop or Shop(), Script(*steps)
+
+    async def script(url):
+        return code
+
+    router = Router([shop], MemoryProfileStore())
+    got = await learn(router, model, "cars.example", queries, tmp_path, scripts=script, **kw)
+    return got, model, shop, router
+
+
+def submit(**change):
+    return {"action": "submit", "recipe": {**GOOD, **change}}
+
+
+async def test_a_site_is_set_up_and_then_searched_without_the_model(tmp_path):
+    got, model, shop, router = await setup(
+        tmp_path,
+        {"action": "open", "url": "/cars/skoda/octavia"},
+        "Let me look.\n```json\n" + json.dumps({"action": "grep", "words": "minyear"}) + "\n```",
+        submit(),
+    )
+    assert got.recipe is not None, got.why
+    assert "HTML entries 'article.card.big' (20)" in model.told[1] and "h1.count: 300" in model.told[1]
+    assert "minYear='from'" in model.told[2]
+    assert len(shop.log) == len(set(shop.log))  # no page is asked for twice during a setup
+    recipe = load("cars.example", tmp_path)
+    q = "Skoda Octavia from 2012 to 2014"
+    res, _ = await replay(router, recipe, FetchRequest(site="cars.example", query=q), parse(q))
+    assert res.status == JobStatus.DONE and len(res.data["items"]) == 60
+    assert not model.steps and len(model.told) == 3
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        ({"ranges": {"year_min": "yearFrom", "year_max": "yearTo"}}, "year is"),  # ignored by the site
+        ({"paging": {"param": "page", "size": 20}}, "pages repeat"),
+        ({"ranges": {**GOOD["ranges"], "price_max": "priceTo"}}, "price is"),
+        ({"total": "h1.nothing"}, "no longer shows its total"),
+        ({"items": "article["}, "not a CSS selector"),
+        ({"fields": {"title": "h3", "url": "a@href"}}, "fields needs year"),
+        ({"url": "https://evil.example/{make}/{model}"}, "is not on cars.example"),
+        ({"url": "https://cars.example/cars/{make}"}, "needs both"),
+        ({"slug": None}, "exactly one of"),
+        ({"route": "stealth"}, 'route is "http" or "browser"'),
+        ({"surprise": 1}, "not valid"),
+    ],
+)
+async def test_a_wrong_recipe_is_refused_with_the_reason_and_can_be_fixed(tmp_path, change, says):
+    got, model, _shop, _router = await setup(tmp_path, submit(**change), submit())
+    assert says in model.told[1]
+    assert got.recipe is not None and got.path == tmp_path / "recipes" / "cars.example.json"
+
+
+async def test_nothing_is_saved_when_no_recipe_passes(tmp_path):
+    bad = submit(paging={"param": "page", "size": 20})
+    got, _model, _shop, _router = await setup(tmp_path, bad, "no idea", bad, max_steps=3)
+    assert got.recipe is None and "3 steps" in got.why
+    got, _model, _shop, _router = await setup(tmp_path, {"action": "give_up", "why": "login needed"})
+    assert got.recipe is None and "login needed" in got.why
+    assert load("cars.example", tmp_path) is None
+
+
+async def test_the_model_cannot_leave_the_site(tmp_path):
+    _got, model, shop, _router = await setup(
+        tmp_path,
+        {"action": "open", "url": "https://cars.example.evil.com/x"},
+        {"action": "open", "url": "file:///etc/passwd"},
+        {"action": "give_up", "why": "-"},
+    )
+    assert all("is not on cars.example" in t for t in model.told[1:])
+    assert {urlsplit(u).hostname for u in shop.log} == {"www.cars.example"}
+
+
+async def test_a_refused_site_never_reaches_the_model(tmp_path):
+    class Wall(Shop):
+        async def run(self, req, profile):
+            return AdapterResult(outcome=Outcome.BLOCKED, detail="challenge", status_code=403, raw=b"no")
+
+    got, model, _shop, _router = await setup(tmp_path, shop=Wall())
+    assert got.recipe is None and "challenge" in got.why and model.told == []
+
+
+async def test_models_are_read_when_a_make_is_first_asked(tmp_path):
+    names = {
+        "url": "https://cars.example/names",
+        "source": {"kind": "html"},
+        "items": "select[name=make] option",
+        "label": "",
+        "id": "@value",
+        "model_url": "https://cars.example/names?make={make}",
+        "models": "select[name=model] option",
+    }
+    step = submit(slug=None, names_from=names, url="https://cars.example/s?make={make}&model={model}")
+    got, _model, shop, router = await setup(tmp_path, step, shop=Shop(ids=True), queries=QUERIES[:1])
+    assert got.recipe is not None, got.why
+    recipe = load("cars.example", tmp_path)
+    assert set(recipe.names) == {"Škoda", "Volkswagen"} and set(recipe.names["Škoda"].children) == {"Octavia"}
+    shop.log.clear()
+    req = FetchRequest(site="cars.example", query="Skoda Fabia", max_pages=1)
+    res, _ = await replay(router, recipe, req, parse("Skoda Fabia"))
+    assert res.status == JobStatus.NEEDS_HUMAN and shop.log == []  # known names only, no request spent
+    res, _ = await replay(router, recipe, req, parse("Skoda"))
+    assert res.status == JobStatus.NEEDS_HUMAN and "needs a model" in res.meta["site_search"]
+
+
+def test_words_become_slugs_in_the_ways_a_site_may_write_them():
+    recipe = SiteRecipe.model_validate({**GOOD, "domain": "cars.example", "version": 1})
+    tries = [(s["make"], s["model"]) for s, _ in resolve(recipe, parse("Land Rover Defender"))]
+    assert tries[0] == ("land-rover", "defender")
+    assert {s["make"] for s, _ in resolve(recipe, parse("VW Golf"))} == {"vw", "volkswagen"}
+    tries = [(s["make"], s["model"]) for s, _ in resolve(recipe, parse("Tesla Model 3"))]
+    assert tries[0] == ("tesla", "model-3")
+
+
+def test_the_page_summary_shows_data_names_and_parameters():
+    rows = [{"id": i, "title": f"SEAT León {i}", "year": 2020, "price": 9000 + i, "url": f"/x{i}"} for i in range(30)]
+    makes = [{"id": i, "label": n, "models": [{"id": 410, "label": "León"}]} for i, n in enumerate("abcdefgh")]
+    makes.append({"id": 39, "label": "SEAT", "models": [{"id": 410, "label": "León"}]})
+    data = {"list": {"0-100": {"items": rows, "totalResults": 1359}}, "makes": makes}
+    page = f"""<title>1.359 cars</title><script>window.__DATA__ = JSON.parse({json.dumps(json.dumps(data))});</script>
+    <a href="/s?MakeIds=39&MinYear=2019&pg=2">2</a><form action="/s"><input name="MaxPrice"></form>"""
+    text = describe(page.encode(), "https://cars.example/s", ["seat", "leon"])
+    for part in (
+        "DATA assigned 'window.__DATA__'",
+        "entries at 'list.*.items' (30)",
+        "'list.*.totalResults' = 1359",
+        "names at 'makes' (9)",
+        '"id": 39',
+        "MinYear",
+        "input MaxPrice",
+    ):
+        assert part in text
+    assert grep(["a.maxPrice(b)", "x"], "maxprice|(a+)+$") == ["a.maxPrice(b)"]  # plain words, not a pattern
+
+
+def client(answers, **kw):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        status, text = answers.pop(0)
+        return httpx.Response(status, json={"content": [{"type": "text", "text": text}], "model": "m"})
+
+    base = {"llm_api_key": "k", "llm_base_url": "https://openrouter.ai/api", "llm_model": "a:free"}
+    s = Settings(_env_file=None, **{**base, "llm_fallback_models": "b:free, paid", "llm_free_only": True, **kw})
+    return MessagesAI(s, httpx.MockTransport(handler)), seen
+
+
+async def test_the_client_moves_to_the_next_free_model_when_one_is_limited():
+    ai, seen = client([(429, ""), (200, "hi"), (200, "again")])
+    assert ai.models == ["a:free", "b:free"]
+    assert await ai.ask("s", [{"role": "user", "content": "x"}]) == "hi"
+    await ai.ask("s", [{"role": "user", "content": "x"}])
+    assert [json.loads(r.content)["model"] for r in seen] == ["a:free", "b:free", "b:free"]
+    assert seen[0].headers["authorization"] == "Bearer k" and "x-api-key" not in seen[0].headers
+
+
+async def test_the_client_says_why_there_is_no_answer():
+    with pytest.raises(AIError, match="CARSTAT_LLM_API_KEY"):
+        client([], llm_api_key=None)
+    with pytest.raises(AIError, match="free"):
+        client([], llm_model="paid", llm_fallback_models=[])
+    ai, _ = client([(401, "")])
+    with pytest.raises(AIError, match="401"):
+        await ai.ask("s", [])
+    ai, _ = client([(429, "")] * 4)
+    with pytest.raises(AIError, match=r"a:free HTTP 429; b:free HTTP 429"):
+        await ai.ask("s", [])

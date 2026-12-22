@@ -10,16 +10,19 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlencode, urljoin
 
+from lxml import etree
+from lxml import html as lxml_html
+from lxml.cssselect import CSSSelector
 from pydantic import BaseModel, ConfigDict, Field
 
 from carstat.discovery.query import Filters
 
 SITES = Path(__file__).parent / "sites"
+SPELLINGS = Path(__file__).parent / "spellings.json"  # groups of names that mean the same
 RANGES = ("year_min", "year_max", "price_min", "price_max")
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 _SLOT = re.compile(r"\{([^{}]+)\}")
@@ -50,10 +53,28 @@ class Paging(_Strict):
 
 
 class Source(_Strict):
-    """Where the page keeps its data: the whole body, a <script id=...>, or `window.<name> = JSON.parse("...")`."""
+    """Where the page keeps its data.
 
-    kind: Literal["json", "script", "assigned"]
+    json: the whole answer. script: <script id="name">. assigned: `name = {...}` or `name = JSON.parse("...")` in a
+    script. jsonld: the list of the page's JSON-LD blocks. html: the page itself (paths are then CSS selectors).
+    """
+
+    kind: Literal["json", "script", "assigned", "jsonld", "html"]
     name: str = ""
+
+
+class NamesFrom(_Strict):
+    """Where the site lists its own names and ids. Paths as in the recipe (CSS for html sources)."""
+
+    url: str
+    source: Source
+    items: str  # the list of makes
+    label: str = "label"  # html: "" is the element's own text
+    id: str = "id"  # html: "@value"
+    models: str = ""  # the models: a path inside a make or, with model_url, on that page
+    model_url: str | None = None  # a page per make, with {make}, when models show only once a make is chosen
+    model_label: str | None = None  # default: as for makes
+    model_id: str | None = None
 
 
 class SiteRecipe(_Strict):
@@ -64,11 +85,16 @@ class SiteRecipe(_Strict):
     ranges: dict[str, str] = Field(default_factory=dict)  # year_min -> the site's parameter
     paging: Paging
     source: Source
-    items: str  # path to the entries; "*" steps into any key or index
-    total: str  # path to the site's own result count
-    fields: dict[str, str]  # field -> path, "a|b" (first with a value) or "text {path}"
+    # Data sources: dotted paths, "*" steps into any key or index. html: CSS selectors.
+    items: str  # the entries
+    total: str  # the site's own result count
+    # field -> path, "a|b" (first with a value) or "text {path}"; html: "css@attribute", "css", "@attribute"
+    fields: dict[str, str]
     year_slack: int = 0  # the site filters on model year but shows the registration date
-    names: dict[str, Name]
+    # What fills the {slots}: names the site lists with its own ids, or the words themselves joined by `slug`
+    names: dict[str, Name] = Field(default_factory=dict)
+    slug: str | None = None  # "-", "_" or "": first name -> {make}, the rest -> {model} ({Make}: capitalised)
+    names_from: NamesFrom | None = None  # `names` was read from here; models per make are added on first use
 
 
 def norm(text: Any) -> str:
@@ -76,42 +102,98 @@ def norm(text: Any) -> str:
     return " ".join(re.findall(r"[^\W_]+", "".join(c for c in s if not unicodedata.combining(c))))
 
 
-@lru_cache
-def load(domain: str) -> SiteRecipe | None:
-    path = SITES / f"{domain.lower().removeprefix('www.').strip('/')}.json"
-    if path.parent != SITES or not path.is_file():
-        return None
-    return SiteRecipe.model_validate_json(path.read_text())
+_GROUPS = [[norm(x) for x in g] for g in json.loads(SPELLINGS.read_text())]
 
 
-def _take(words: str, names: dict[str, Name]) -> tuple[str, Name, str] | None:
-    """The longest known name in the words, and the words left without it."""
-    spelled = sorted(((norm(s), k) for k, n in names.items() for s in (k, *n.aliases)), key=lambda x: -len(x[0]))
-    for said, key in spelled:
-        if f" {said} " in f" {words} ":
-            return key, names[key], f" {words} ".replace(f" {said} ", " ", 1).strip()
+def spellings(text: str) -> list[str]:
+    """A name and the other ways of writing it ("vw", "volkswagen")."""
+    said = norm(text)
+    return next((g for g in _GROUPS if said in g), [said])
+
+
+def _file(folder: Path, domain: str) -> Path:
+    name = domain.lower().removeprefix("www.").strip("/")
+    if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", name):
+        raise RecipeError(f"not a domain: {domain!r}")
+    return folder / f"{name}.json"
+
+
+def load(domain: str, home: Path | None = None) -> SiteRecipe | None:
+    """The site's recipe: one learned on this machine (<home>/recipes) wins over one shipped with the code."""
+    for folder in ([home / "recipes"] if home else []) + [SITES]:
+        try:
+            path = _file(folder, domain)
+        except RecipeError:
+            return None
+        if path.is_file():
+            return SiteRecipe.model_validate_json(path.read_text())
     return None
 
 
-def resolve(recipe: SiteRecipe, f: Filters) -> tuple[dict[str, str], dict[str, str]]:
-    """(slot values, what entries must say) for the words asked. Every word has to be known."""
+def save(recipe: SiteRecipe, home: Path) -> Path:
+    path = _file(home / "recipes", recipe.domain)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(recipe.model_dump(exclude_defaults=True), indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+    return path
+
+
+Slots = tuple[dict[str, str], dict[str, str]]  # what fills the address, what entries must say
+
+
+def _take(words: str, names: dict[str, Name]) -> tuple[Name, str] | None:
+    """The longest known name in the words, and the words left without it."""
+    spelled = [(norm(s), n) for k, n in names.items() for own in (k, *n.aliases) for s in (own, *spellings(own))]
+    for said, name in sorted(spelled, key=lambda x: -len(x[0])):
+        if said and f" {said} " in f" {words} ":
+            return name, f" {words} ".replace(f" {said} ", " ", 1).strip()
+    return None
+
+
+def _by_slug(recipe: SiteRecipe, words: list[str]) -> list[Slots]:
+    """Every reading of the words as <make> <model>; the entries' own fields decide which one is right."""
+    if len(words) < 2:
+        raise RecipeError(f"the {recipe.domain} recipe needs a make and a model, not '{' '.join(words)}'")
+    known = [k for k in range(1, len(words)) if any(" ".join(words[:k]) in g for g in _GROUPS)]
+    cuts = known[-1:] or list(range(1, min(3, len(words))))
+    out: list[Slots] = []
+    for cut in cuts:
+        make, model = " ".join(words[:cut]), " ".join(words[cut:])
+        for said in dict.fromkeys((make, *spellings(make))):
+            slots = {"make": said, "model": model, "Make": said.title(), "Model": model.title()}
+            out.append(
+                ({k: v.replace(" ", recipe.slug or "") for k, v in slots.items()}, {"make": make, "model": model})
+            )
+    return out
+
+
+def resolve(recipe: SiteRecipe, f: Filters) -> list[Slots]:
+    """The ways to fill the address for the words asked. Every word has to be used."""
     words, names = norm(" ".join(f.words)), recipe.names
+    if not names:
+        return _by_slug(recipe, words.split())
     slots: dict[str, str] = {}
     expect: dict[str, str] = {}
     while names:
+        if slots and not words:
+            raise RecipeError(f"the {recipe.domain} recipe needs a model too, not only '{norm(' '.join(f.words))}'")
         got = _take(words, names)
         if got is None:
-            raise RecipeError(f"'{words}' is not a name the {recipe.domain} recipe knows (has: {', '.join(names)})")
-        _, name, words = got
+            has = ", ".join(list(names)[:12]) + (" ..." if len(names) > 12 else "")
+            raise RecipeError(f"'{words}' is not a name the {recipe.domain} recipe knows (has: {has})")
+        name, words = got
         slots |= name.slots
         expect |= name.expect
         names = name.children
     if words:
         raise RecipeError(f"the {recipe.domain} recipe can't search for '{words}'")
-    return slots, expect
+    return [(slots, expect)]
 
 
 def build_url(recipe: SiteRecipe, slots: dict[str, str], f: Filters, page: int = 1) -> str:
+    if missing := [s for s in _SLOT.findall(recipe.url) if s not in slots]:
+        raise RecipeError(f"the {recipe.domain} recipe needs a {' and a '.join(missing)} to search")
     url = _SLOT.sub(lambda m: quote(slots[m.group(1)], safe=""), recipe.url)
     params: list[tuple[str, str]] = []
     for r in RANGES:
@@ -132,17 +214,73 @@ def page_data(source: Source, body: bytes) -> Any:
         if source.kind == "json":
             # a browser shows a JSON answer inside <pre>
             if text.lstrip().startswith("<"):
-                from lxml import html as lxml_html
-
                 text = "".join(lxml_html.fromstring(text).xpath("//pre//text()"))
             return json.loads(text)
         if source.kind == "script":
             m = re.search(rf'<script[^>]*\bid="{re.escape(source.name)}"[^>]*>(.*?)</script>', text, re.S)
             return json.loads(m.group(1)) if m else None
-        m = re.search(rf"{re.escape(source.name)}\s*=\s*JSON\.parse\(", text)
-        return json.loads(json.JSONDecoder().raw_decode(text, m.end())[0]) if m else None
+        if source.kind == "jsonld":
+            return ld_blocks(text)
+        m = re.search(rf"(?<![\w.$]){re.escape(source.name)}\s*=\s*(JSON\.parse\(\s*)?", text)
+        if m is None:
+            return None
+        value = json.JSONDecoder().raw_decode(text, m.end())[0]
+        return json.loads(value) if m.group(1) else value
     except (ValueError, TypeError):
         return None
+
+
+_LD = re.compile(r"<script[^>]+application/ld\+json[^>]*>(.*?)</script>", re.I | re.S)
+
+
+def ld_blocks(text: str) -> list[Any]:
+    out = []
+    for block in _LD.findall(text):
+        try:
+            out.append(json.loads(block))
+        except ValueError:
+            continue
+    return out
+
+
+def number(value: Any) -> int | None:
+    """A count as data or as the site writes it ("1.359 coches", "2 599")."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int | float):
+        return int(value)
+    m = re.search(r"\d{1,3}(?:[.,'\s\u00a0\u202f]\d{3})+(?!\d)|\d+", str(value))
+    return int(re.sub(r"\D", "", m.group(0))) if m else None
+
+
+def _css(el: Any, spec: str) -> str | None:
+    """ "css@attribute", "css" (its text) or "@attribute" of the element itself; "a|b" takes the first with a value."""
+    for one in spec.split("|"):
+        css, _, attr = one.strip().rpartition("@") if "@" in one else (one.strip(), "", "")
+        try:
+            hits = CSSSelector(css)(el) if css.strip() else [el]
+        except Exception as e:
+            raise RecipeError(f"'{css}' is not a CSS selector lxml can use") from e
+        for hit in hits:
+            text = hit.get(attr) if attr else " ".join(hit.text_content().split())
+            if text:
+                return str(text)
+    return None
+
+
+def _read_html(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], Any]:
+    try:
+        doc = lxml_html.fromstring(body.decode("utf-8", "replace"))
+    except (ValueError, etree.ParserError) as e:
+        raise RecipeError("the page is empty") from e
+    for junk in doc.xpath("//script|//style"):
+        junk.drop_tree()
+    try:
+        cards = CSSSelector(recipe.items)(doc)
+    except Exception as e:
+        raise RecipeError(f"'{recipe.items}' is not a CSS selector lxml can use") from e
+    rows = [{k: v for k, spec in recipe.fields.items() if (v := _css(card, spec)) is not None} for card in cards]
+    return rows, _css(doc, recipe.total)
 
 
 def dig(data: Any, path: str) -> Any:
@@ -171,19 +309,27 @@ def _value(row: Any, spec: str) -> Any:
 
 def read_page(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], int]:
     """(entries, the site's own total). RecipeError when the page's data isn't where the recipe says."""
-    data = page_data(recipe.source, body)
-    rows, total = dig(data, recipe.items), dig(data, recipe.total)
-    if not isinstance(rows, list) or not isinstance(total, int):
-        raise RecipeError(f"the page no longer holds its entries at '{recipe.items}'")
-    out = []
-    for row in rows:
-        item = {k: v for k, spec in recipe.fields.items() if (v := _value(row, spec)) is not None}
+    if recipe.source.kind == "html":
+        out, shown = _read_html(recipe, body)
+    else:
+        data = page_data(recipe.source, body)
+        if data is None:
+            raise RecipeError(f"the page has no data in {recipe.source.kind} '{recipe.source.name}'")
+        rows, shown = dig(data, recipe.items), dig(data, recipe.total)
+        if not isinstance(rows, list):
+            raise RecipeError(f"the page no longer holds its entries at '{recipe.items}'")
+        out = [{k: v for k, spec in recipe.fields.items() if (v := _value(row, spec)) is not None} for row in rows]
+    total = number(shown)
+    if total is None:
+        raise RecipeError(f"the page no longer shows its total at '{recipe.total}'")
+    for item in out:
         if "url" in item:
             item["url"] = urljoin(f"https://www.{recipe.domain}/", str(item["url"]))
         if "year" in item:
             m = _YEAR.search(str(item["year"]))
             item["year"] = int(m.group(0)) if m else None
-        out.append(item)
+        if isinstance(item.get("price"), str):
+            item["price"] = number(item["price"])
     return out, total
 
 
@@ -192,8 +338,9 @@ def misfit(item: dict[str, Any], f: Filters, expect: dict[str, str], slack: int 
     if not item.get("title") or not item.get("url"):
         return "no title or link"
     for field, text in expect.items():
-        if norm(text) not in norm(item.get(field, "")):
-            return f"{field} is {item.get(field)!r}"
+        own = item.get(field) or item["title"]  # a site without that field names it in the title
+        if not any(f" {said} " in f" {norm(own)} " for said in spellings(text)):
+            return f"{field} is {own!r}, not {text!r}"
     for lo, hi, field, give in ((f.year_min, f.year_max, "year", slack), (f.price_min, f.price_max, "price", 0)):
         if lo is None and hi is None:
             continue

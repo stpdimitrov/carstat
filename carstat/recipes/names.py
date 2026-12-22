@@ -1,0 +1,93 @@
+"""The site's own names and ids ("Skoda" is 93), read from the lists the site itself shows."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from lxml import etree
+from lxml import html as lxml_html
+from lxml.cssselect import CSSSelector
+
+from carstat.core.models import FetchRequest, JobStatus, Route
+from carstat.core.router import Router
+from carstat.discovery.query import Filters
+from carstat.recipes.model import Name, RecipeError, SiteRecipe, Source, _css, _take, dig, norm, page_data, save
+
+_COUNT = re.compile(r"\s*[(\[]\s*[\d.,\s]+[)\]]\s*$")  # "Octavia (1 981)"
+
+
+def _rows(source: Source, body: bytes, path: str) -> list[Any]:
+    if source.kind == "html":
+        try:
+            return list(CSSSelector(path)(lxml_html.fromstring(body.decode("utf-8", "replace"))))
+        except (ValueError, etree.ParserError) as e:
+            raise RecipeError("the page with the names is empty") from e
+        except Exception as e:
+            raise RecipeError(f"'{path}' is not a CSS selector lxml can use") from e
+    rows = dig(page_data(source, body), path)
+    if isinstance(rows, dict):  # {"93": {"name": ..}} or {"skoda": "Skoda"}
+        rows = [{"key": k, **v} if isinstance(v, dict) else {"key": k, "value": v} for k, v in rows.items()]
+    return rows if isinstance(rows, list) else []
+
+
+def _pair(row: Any, label: str, ident: str, html: bool) -> tuple[str, str] | None:
+    said, value = (_css(row, label), _css(row, ident)) if html else (dig(row, label), dig(row, ident))
+    text = _COUNT.sub("", str(said or "")).strip()
+    if not norm(text) or value in (None, "") or isinstance(value, dict | list):
+        return None
+    return text, str(value)
+
+
+def _models(recipe: SiteRecipe, rows: list[Any]) -> dict[str, Name]:
+    at = recipe.names_from
+    assert at is not None
+    label, ident = at.model_label or at.label, at.model_id or at.id
+    out: dict[str, Name] = {}
+    for row in rows:
+        if got := _pair(row, label, ident, at.source.kind == "html"):
+            out.setdefault(got[0], Name(slots={"model": got[1]}, expect={"model": got[0]}))
+    return out
+
+
+async def _open(router: Router, recipe: SiteRecipe, req: FetchRequest, url: str) -> bytes:
+    route = Route[recipe.route.upper()]
+    res = await router.fetch(req.model_copy(update={"url": url, "query": None, "start_route": route, "selectors": {}}))
+    if res.status != JobStatus.DONE or not res.raw:
+        raise RecipeError(f"the page with the names, {url}, could not be fetched")
+    return res.raw
+
+
+async def complete(
+    router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filters, home: Path | None = None
+) -> SiteRecipe:
+    """The recipe with the names this search needs: every make once, a make's models the first time it is asked."""
+    at = recipe.names_from
+    if at is None:
+        return recipe
+    names = dict(recipe.names)
+    if not names:
+        body = await _open(router, recipe, req, at.url)
+        for row in _rows(at.source, body, at.items):
+            if got := _pair(row, at.label, at.id, at.source.kind == "html"):
+                inside = dig(row, at.models) if at.models and not at.model_url and isinstance(row, dict) else None
+                kids = _models(recipe, inside) if isinstance(inside, list) else {}
+                names.setdefault(got[0], Name(slots={"make": got[1]}, expect={"make": got[0]}, children=kids))
+        if not names:
+            raise RecipeError(f"no names at '{at.items}' on {at.url}")
+    hit = _take(norm(" ".join(f.words)), names)
+    if at.model_url and hit and hit[1] and not hit[0].children:
+        make = hit[0]
+        url = at.model_url.replace("{make}", quote(make.slots["make"], safe=""))
+        kids = _models(recipe, _rows(at.source, await _open(router, recipe, req, url), at.models))
+        if not kids:
+            raise RecipeError(f"no models at '{at.models}' on {url}")
+        names = {k: n.model_copy(update={"children": kids}) if n is make else n for k, n in names.items()}
+    if names == recipe.names:
+        return recipe
+    recipe = recipe.model_copy(update={"names": names})
+    if home is not None:
+        save(recipe, home)
+    return recipe

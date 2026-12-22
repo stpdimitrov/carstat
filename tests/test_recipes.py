@@ -138,7 +138,7 @@ async def test_a_search_is_replayed_the_same_way_twice(domain):
 
 @pytest.mark.parametrize("domain", SITES)
 @pytest.mark.parametrize(
-    ("break_", "says"), [("model", "model is"), ("paging", "pages repeat"), ("layout", "no longer holds")]
+    ("break_", "says"), [("model", "model is"), ("paging", "pages repeat"), ("layout", "the page has no data")]
 )
 async def test_a_broken_recipe_is_held_not_guessed_around(domain, break_, says):
     recipe, _site, router, req, f = setup(domain, break_=break_)
@@ -165,13 +165,13 @@ def test_site_names_and_parameters():
     b, c = load("bilbasen.dk"), load("coches.net")
     for said in ("VW Golf", "volkswagen golf"):
         f = parse(f"{said} from 2018 to 2022")
-        url = build_url(b, resolve(b, f)[0], f, 2)
+        url = build_url(b, resolve(b, f)[0][0], f, 2)
         assert url.startswith("https://www.bilbasen.dk/brugt/bil/vw/ms-golf-serie?")
         assert url.endswith("yearfrom=2018&yearto=2022&page=2")
     f = parse("Seat León from 2019 to 2023")
-    assert "ModelIds%5B0%5D=410&MinYear=2019&MaxYear=2023" in build_url(c, resolve(c, f)[0], f)
+    assert "ModelIds%5B0%5D=410&MinYear=2019&MaxYear=2023" in build_url(c, resolve(c, f)[0][0], f)
     with pytest.raises(RecipeError, match="no price_max"):
-        build_url(b, resolve(b, parse("VW Golf"))[0], Filters(price_max=9))
+        build_url(b, resolve(b, parse("VW Golf"))[0][0], Filters(price_max=9))
 
 
 async def test_site_search_uses_the_recipe_only_when_turned_on(monkeypatch):

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import math
+from pathlib import Path
 from typing import Any
 
 from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Route
 from carstat.core.router import Router
 from carstat.discovery.query import Filters
 from carstat.recipes.model import RecipeError, SiteRecipe, build_url, misfit, read_page, resolve
+from carstat.recipes.names import complete
 
 MIN_FIT = 0.95  # share of entries that must be what was asked
 MIN_COVERAGE = 0.95  # share of the entries the fetched pages should hold (from the site's own total)
@@ -21,7 +23,7 @@ PAGE_PAUSE_S = 1.0
 
 
 async def replay(
-    router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filters, *, cap: int = 100
+    router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filters, *, cap: int = 100, home: Path | None = None
 ) -> tuple[FetchResult, str | None]:
     attempts: list[Attempt] = []
     meta: dict[str, Any] = {"recipe": f"{recipe.domain}@{recipe.version}", "route_key": f"recipe:{recipe.domain}"}
@@ -33,11 +35,13 @@ async def replay(
         )
 
     try:
-        slots, expect = resolve(recipe, f)
-        first_url = build_url(recipe, slots, f)
+        recipe = await complete(router, recipe, req, f, home)
+        ways = resolve(recipe, f)
+        urls = [build_url(recipe, slots, f) for slots, _ in ways]
     except RecipeError as e:
         return stop(JobStatus.NEEDS_HUMAN, str(e)), None
 
+    slots, expect, first_url = *ways[0], urls[0]
     seen: dict[str, dict[str, Any]] = {}
     bad: list[str] = []
     rows = total = 0
@@ -60,12 +64,23 @@ async def replay(
         attempts.extend(res.attempts)
         if res.status == JobStatus.ESCALATE:
             return res.model_copy(update={"attempts": attempts}), None
+        another = page == 1 and len(ways) > 1
+        if another and res.status in (JobStatus.NOT_FOUND, JobStatus.NO_DATA):
+            ways, urls = ways[1:], urls[1:]
+            slots, expect, first_url = *ways[0], urls[0]
+            continue
         if res.status != JobStatus.DONE or not res.raw:
             return stop(res.status, f"page {page} of {first_url} could not be fetched"), first_url
         try:
             items, shown = read_page(recipe, res.raw)
         except RecipeError as e:
             return stop(JobStatus.NEEDS_REVIEW, f"page {page}: {e}"), first_url
+        whys = [misfit(item, f, expect, recipe.year_slack) for item in items]
+        if another and (not items or sum(w is None for w in whys) < len(items) * MIN_FIT):
+            # the words read another way ("land rover" + "defender"): the entries' own fields decide
+            ways, urls = ways[1:], urls[1:]
+            slots, expect, first_url = *ways[0], urls[0]
+            continue
         last = res
         if page == 1:
             total = shown
@@ -75,8 +90,8 @@ async def replay(
                 return stop(JobStatus.NEEDS_REVIEW, f"the site shows {total} results but page 1 has none"), first_url
             pages = min(math.ceil(total / per_page), req.max_pages or cap, cap)
         rows += len(items)
-        for item in items:
-            if why := misfit(item, f, expect, recipe.year_slack):
+        for item, why in zip(items, whys, strict=True):
+            if why:
                 bad.append(why)
             else:
                 seen.setdefault(str(item["url"]), item)
