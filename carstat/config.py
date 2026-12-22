@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+from typing import Annotated, Literal
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -30,6 +32,38 @@ class Settings(BaseSettings):
     store_raw_bodies: bool = True
     # Normalizer
     llm_extraction: bool = False  # pluggable LLM extractor, off by default
+    # Listing extraction engine: v1 = rule-based card guessing (carstat.extract.items); v2 = structured data
+    # first, then a cached per-site recipe, then Claude (carstat.extract.v2, docs/extraction-v2.md)
+    extract_engine: str = "v1"
+    extract_llm: bool = True  # v2 only: let Claude read a page no structured source or recipe covers
+    # when Claude may be called (v2): "onboard" = only for a site with no successful run yet (it learns the
+    # site's recipe and listing address, later runs reuse them for free); "always"; "off"
+    ai_mode: Literal["off", "onboard", "always"] = "onboard"
+    section_discovery: bool = True  # site search: find the section that lists records (/used/ among /news/)
+    llm_model: str = "claude-haiku-5-5"
+    # another server speaking Anthropic's Messages API (a gateway such as FreeLLMAPI: http://localhost:3001).
+    # Unset: Anthropic (or ANTHROPIC_BASE_URL). A gateway's answers are read as JSON from the text, since
+    # its models may not support structured outputs, and cost $0 in the report.
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None  # sent as a Bearer token to a gateway (x-api-key to Anthropic)
+    # refuse any model whose id doesn't end in ":free" (OpenRouter's free models; "openrouter/free" picks one)
+    llm_free_only: bool = False
+    # tried in order when the model is rate-limited (429) or unavailable; free-only drops any non-:free id.
+    # Empty with free-only on OpenRouter: openrouter/free (it picks any free model)
+    # (comma-separated or a JSON list)
+    llm_fallback_models: Annotated[list[str], NoDecode] = []
+
+    @field_validator("llm_fallback_models", mode="before")
+    @classmethod
+    def _models_list(cls, v: object) -> object:
+        return _split_models(v)
+
+    llm_rate_limit_wait_s: float = 8.0  # one wait-and-retry per model on a 429 (Retry-After when shorter)
+    llm_effort: str = "low"
+    llm_max_page_chars: int = 60_000  # compacted page sent to the model (~15k tokens)
+    llm_calls_per_site: int = 6  # per process: extraction + navigation calls on one site
+    llm_price_in_per_mtok: float = 0.10  # for the cost report only (Haiku 5.5 list price)
+    llm_price_out_per_mtok: float = 0.50
     # Extra schema/site-mapping plugin modules, comma-separated (read by normalize.registry at load)
     plugins: str = ""
     # Queue / workers (Redis + arq)
@@ -99,6 +133,17 @@ class Settings(BaseSettings):
     @property
     def adaptive_db(self) -> Path:
         return self.home / "adaptive.db"
+
+
+def _split_models(v: object) -> object:
+    if isinstance(v, str):
+        v = v.strip()
+        if v.startswith("["):
+            import json
+
+            return json.loads(v)
+        return [m.strip() for m in v.split(",") if m.strip()]
+    return v
 
 
 def get_settings() -> Settings:

@@ -60,7 +60,9 @@ def select(page: Any, selectors: dict[str, str]) -> tuple[dict[str, list[str]], 
     return values, hits
 
 
-def extract_page(page: Any, selectors: dict[str, str] | None = None) -> tuple[dict[str, Any], int | None]:
+def extract_page(
+    page: Any, selectors: dict[str, str] | None = None, find_items: bool = True
+) -> tuple[dict[str, Any], int | None]:
     data: dict[str, Any] = {
         "title": _first_text(page, "title"),
         "description": _attr(page, 'meta[name="description"]', "content")
@@ -73,7 +75,7 @@ def extract_page(page: Any, selectors: dict[str, str] | None = None) -> tuple[di
     hits: int | None = None
     if selectors:
         data["fields"], hits = select(page, selectors)
-    else:  # no selectors: find the repeated cards/rows of a listing page on our own
+    elif find_items:  # no selectors: find the repeated cards/rows of a listing page on our own (engine v1)
         from carstat.extract.items import extract_items
 
         body = getattr(page, "body", None) or b""

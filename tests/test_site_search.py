@@ -294,3 +294,59 @@ def test_query_links_match_cyrillic_words_by_text_and_transliterated_path():
 def test_apply_transliterates_path_slugs_only():
     assert ss.apply("https://s.bg/obiavi/{query_path}", "мезонет София") == "https://s.bg/obiavi/mezonet/sofiya"
     assert ss.apply("https://s.bg/s?q={query}", "мезонет").endswith("q=%D0%BC%D0%B5%D0%B7%D0%BE%D0%BD%D0%B5%D1%82")
+
+
+SEC_HOME = """<html><body><nav><a href="/news/">News</a><a href="/finder/">Station finder</a>
+<a href="/used/">Used</a><a href="/account/">Account</a></nav><p>Welcome</p></body></html>"""
+SEC_NEWS = "<html><body>" + "".join(f'<a href="/news/story-{n}">Story {n}</a>' for n in range(3)) + "</body></html>"
+SEC_USED = (
+    '<html><body><ul class="makes"><a href="/used/acme/">Acme</a><a href="/used/zenith/">Zenith</a></ul>'
+    + "".join(
+        f'<div class="card"><h3><a href="/used/zenith/z-{n}-1234567{n}">Zenith Z {n}</a></h3><p>$ {900 + n}</p></div>'
+        for n in range(8)
+    )
+    + "</body></html>"
+)
+SEC_ACME = (
+    '<html><body><div class="list">'
+    + "".join(
+        f'<div class="card"><h3><a href="/used/acme/550-{n}-7654321{n}">Acme 550 {n}</a></h3><p>$ {500 + n}</p></div>'
+        for n in range(6)
+    )
+    + "</div></body></html>"
+)
+
+
+class SectionSite:
+    route = Route.HTTP
+
+    def __init__(self):
+        self.urls = []
+
+    def skip_reason(self, req, profile):
+        return None if req.url else "needs a URL"
+
+    async def run(self, req, profile):
+        from carstat.extract.items import extract_items
+
+        self.urls.append(req.url)
+        pages = {
+            "https://sec.example/": SEC_HOME,
+            "https://sec.example/news/": SEC_NEWS,
+            "https://sec.example/finder/": "<html><body><form><input name='zip'></form></body></html>",
+            "https://sec.example/used/": SEC_USED,
+            "https://sec.example/used/acme/": SEC_ACME,
+        }
+        body = pages.get(req.url)
+        if body is None:
+            return AdapterResult(outcome=Outcome.NOT_FOUND, data=None, raw=b"", final_url=req.url, status_code=404)
+        data = {"title": "t", "canonical": None, "json_ld": [], "items": extract_items(body, req.url)}
+        return AdapterResult(outcome=Outcome.OK, data=data, raw=body.encode(), final_url=req.url, status_code=200)
+
+
+async def test_the_section_that_lists_records_is_found_without_the_model():
+    site = SectionSite()
+    r = Router([Catalog(), site], MemoryProfileStore())
+    res, url = await ss.fetch(r, FetchRequest(site="sec.example", query="Acme 550"))
+    assert res.status == JobStatus.DONE and url == "https://sec.example/used/acme/", res.meta.get("site_search")
+    assert len(res.data["items"]) == 6

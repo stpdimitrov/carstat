@@ -6,6 +6,10 @@
     uv run python scripts/site_regress.py --pages 3 --out /tmp/regress.json
     uv run python scripts/site_regress.py --dump /tmp/regress-pages   # last page of every case that isn't ok
     uv run python scripts/site_regress.py --set holdout      # only sites the code was never tuned on
+    uv run python scripts/site_regress.py --set holdout --engine v2 --save /tmp/pages   # extraction v2 + Claude
+        (v2 needs `uv sync --extra llm` and `ant auth login` or ANTHROPIC_API_KEY; without them it runs
+        structured data + recipes only). --save keeps the last page of every case for
+        scripts/extract_compare.py, which scores v1 against v2 on those pages without the network.
 
 Each case runs the same code as a job (site search -> pages -> filters) without Postgres; learned site recipes
 go to a fresh CARSTAT_HOME unless --keep-profiles. Verdicts:
@@ -24,6 +28,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -59,10 +64,16 @@ HOLDOUT: list[tuple[str, str]] = [
 ]
 
 
-def audit(items: list[Any], f: Any) -> tuple[list[Any], list[str]]:
+RELAX_ON_FILTERED_PAGE = os.environ.get("REGRESS_STRICT") != "1"  # REGRESS_STRICT=1 undoes the let-off below
+
+
+def audit(items: list[Any], f: Any, page_url: str | None = None) -> tuple[list[Any], list[str]]:
     """Clean entries only, judged apart from the code under test: a title that is a name (not a price or a
     label), that names the words asked (title or link; a word no entry's name uses, like a make the site
-    abbreviates, is let off), a link of its own to a page on the site, and in the asked range."""
+    abbreviates, is let off), a link of its own to a page on the site, and in the asked range.
+
+    On a page the site itself filtered to every word (/fiat/panda/), an entry may leave out the first word
+    (the make: "Panda 4x4"); it still has to name the rest ("Fiat 900" doesn't pass)."""
     from urllib.parse import unquote, urlsplit
 
     from carstat.discovery.query import Filters, item_matches
@@ -76,6 +87,12 @@ def audit(items: list[Any], f: Any) -> tuple[list[Any], list[str]]:
     words = [w for w in f.words if any(names_all(name(i), [w]) for i in dicts)]
     ranges = Filters(**{**f.model_dump(), "words": []})
     urls = [i.get("url") for i in dicts]
+    on_page = {w.lower() for w in re.findall(r"[^\W_]+", unquote(urlsplit(page_url or "").path))}
+    filtered = RELAX_ON_FILTERED_PAGE and len(words) > 1 and all(w.lower() in on_page for w in words)
+
+    def names(i: dict[str, Any]) -> bool:
+        return names_all(name(i), words) or (filtered and names_all(name(i), words[1:]))
+
     good, bad = [], []
     for i in dicts:
         t, url = str(i.get("title") or ""), str(i.get("url") or "")
@@ -83,7 +100,7 @@ def audit(items: list[Any], f: Any) -> tuple[list[Any], list[str]]:
             "no name"
             if not (t and is_title(t) and any(c.isalpha() for c in t))
             else "words"
-            if not words or not names_all(name(i), words)
+            if not words or not names(i)
             else "no link"
             if not url or INTERNAL_PATH.search(urlsplit(url).path)
             else "shared link"
@@ -108,7 +125,7 @@ def judge(res: Any, query: str) -> dict[str, Any]:
     status = res.status.value
     row: dict[str, Any] = {"status": status, "items": len(items), "pages": len(res.meta.get("pages") or []) or None}
     if status == "done" and items:
-        good, bad = audit(items, f)
+        good, bad = audit(items, f, res.meta.get("browsed_url"))
         row["matching"] = f"{len(good)}/{len(items)}"
         row["verdict"] = "ok" if not bad else "partial"
         row["sample"] = [str(i.get("title"))[:70] for i in items[:3] if isinstance(i, dict)]
@@ -125,6 +142,9 @@ def judge(res: Any, query: str) -> dict[str, Any]:
     row["pagination"] = res.meta.get("pagination")
     row["urls"] = [i.get("url") for i in items if isinstance(i, dict)][:50]
     row["route"] = res.route.label if res.route else None
+    ext = data.get("extract") if isinstance(data.get("extract"), dict) else None
+    if ext:
+        row["extract"] = ext.get("source")
     row["last_attempts"] = [f"{a.route.label}:{a.outcome.value} {a.detail[:80]}" for a in res.attempts[-3:]]
     return row
 
@@ -135,10 +155,12 @@ async def run(
     pages: int,
     timeout: int,
     dump: str | None = None,
+    save: str | None = None,
 ) -> list[dict[str, Any]]:
     from carstat.app import build_app
     from carstat.core.models import FetchRequest, Route
     from carstat.discovery import site_search
+    from carstat.extract.v2.llm import USAGE
 
     out = []
     async with build_app(use_db=False) as app:
@@ -153,11 +175,21 @@ async def run(
                     os.makedirs(dump, exist_ok=True)
                     with open(os.path.join(dump, f"{site}.html"), "wb") as fh:
                         fh.write(res.raw)
+                if save and res.raw:
+                    os.makedirs(save, exist_ok=True)
+                    with open(os.path.join(save, f"{site}.html"), "wb") as fh:
+                        fh.write(res.raw)
+                    page_url = str(res.meta.get("final_url") or _url or "")
+                    with open(os.path.join(save, f"{site}.json"), "w") as fh:
+                        json.dump({"site": site, "query": query, "url": page_url}, fh)
             except TimeoutError:
                 row = {"status": "error", "verdict": "blocked", "why": f"timed out after {timeout}s"}
             except Exception as e:  # report and go on
                 row = {"status": "error", "verdict": "blocked", "why": f"{type(e).__name__}: {e}"[:300]}
             row |= {"site": site, "query": query, "seconds": round(time.monotonic() - t, 1)}
+            used = USAGE.get(site.removeprefix("www."))
+            if used and used.calls:
+                row["llm"] = used.as_dict()
             print(json.dumps(row, ensure_ascii=False), flush=True)
             out.append(row)
     return out
@@ -173,18 +205,53 @@ def main() -> None:
     ap.add_argument("--keep-profiles", action="store_true", help="use the normal CARSTAT_HOME (learned recipes kept)")
     ap.add_argument("--out", help="write all rows as JSON here")
     ap.add_argument("--dump", help="save the last page seen for every case that isn't ok in this folder")
+    ap.add_argument("--engine", choices=["v1", "v2"], help="extraction engine (default: CARSTAT_EXTRACT_ENGINE)")
+    ap.add_argument("--ai", choices=["off", "onboard", "always"], help="AI mode (default: CARSTAT_AI_MODE, onboard)")
+    ap.add_argument("--save", help="save the last page + its url and query of every case (for extract_compare)")
     a = ap.parse_args()
+    if a.engine:
+        os.environ["CARSTAT_EXTRACT_ENGINE"] = a.engine
+    if a.ai:
+        os.environ["CARSTAT_AI_MODE"] = a.ai
     if not a.keep_profiles:
         os.environ["CARSTAT_HOME"] = tempfile.mkdtemp(prefix="carstat-regress-")
     pool = {"dev": CASES, "holdout": HOLDOUT, "all": CASES + HOLDOUT}[a.set]
     cases = [c for c in pool if not a.sites or c[0] in a.sites]
-    rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump))
-    print("\n| site | query | verdict | items (matching) | pages | why |\n|---|---|---|---|---|---|")
+    from carstat.config import get_settings
+    from carstat.extract.v2 import llm as llm_mod
+
+    v2 = get_settings().extract_engine == "v2"
+    import subprocess
+
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    st = get_settings()
+    where = st.llm_base_url or os.environ.get("ANTHROPIC_BASE_URL") or "Anthropic"
+    print(
+        f"code {head or '?'}, engine {st.extract_engine}, AI mode {st.ai_mode}, model {st.llm_model} via {where}",
+        flush=True,
+    )
+    if v2 and llm_mod.get_llm() is None:
+        print(f"!! MODEL OFF: {llm_mod.off_reason() or 'CARSTAT_EXTRACT_LLM is false'}", flush=True)
+    rows = asyncio.run(run(cases, a.max, a.pages, a.timeout, a.dump, a.save))
+    print(
+        "\n| site | query | verdict | items (matching) | pages | LLM calls / tokens in+out / $ | why |"
+        "\n|---|---|---|---|---|---|---|"
+    )
     for r in rows:
+        u = r.get("llm") or {}
+        cost = f"{u['calls']} / {u['input_tokens']}+{u['output_tokens']} / {u['usd']:.4f}" if u else "-"
+        if u.get("models"):
+            cost += f" ({', '.join(u['models'])})"
         print(
             f"| {r['site']} | {r['query']} | {r['verdict']} | {r.get('items', 0)} ({r.get('matching', '-')}) "
-            f"| {r.get('pages') or '-'} | {str(r.get('why', '')).replace('|', '/')[:160]} |"
+            f"| {r.get('pages') or '-'} | {cost} | {str(r.get('why', '')).replace('|', '/')[:160]} |"
         )
+    spent = [r["llm"] for r in rows if r.get("llm")]
+    if spent:
+        total = sum(x["usd"] for x in spent)
+        print(f"LLM: {sum(x['calls'] for x in spent)} calls, ${total:.4f} total, ${total / len(rows):.4f} per site")
+    if v2 and llm_mod.off_reason():
+        print(f"!! MODEL OFF for this run: {llm_mod.off_reason()}")
     unseen = {site for site, _ in HOLDOUT}
     for label, part in (
         ("dev", [r for r in rows if r["site"] not in unseen]),

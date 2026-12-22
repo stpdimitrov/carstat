@@ -26,6 +26,9 @@ dependencies = [
 [project.optional-dependencies]
 # AI second opinion on a new site route (CARSTAT_LLM_JUDGE=true); local Ollama by default
 judge = ["scrapegraphai>=2.3"]
+# Claude for extraction engine v2 (CARSTAT_EXTRACT_ENGINE=v2): `uv sync --extra llm`, then `ant auth login`
+# or ANTHROPIC_API_KEY
+llm = ["anthropic>=1.0"]
 
 [project.scripts]
 carstat = "carstat.cli:main"

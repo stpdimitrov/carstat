@@ -39,6 +39,9 @@ class SiteProfile(BaseModel):
     # a site+query run over any other route is held for review (the route is locked once confirmed)
     confirmed_routes: list[str] = Field(default_factory=list)
     skip_checks: list[str] = Field(default_factory=list)  # checks a person turned off for this site ("count")
+    # extraction v2: CSS recipes Claude wrote for this site's listing layouts (newest first, a few kept); run
+    # without the model on every later page, re-learned when none passes validation
+    extract_recipes: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ProfileStore(Protocol):
