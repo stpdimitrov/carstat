@@ -83,6 +83,9 @@ class NamesFrom(_Strict):
     # the models: a path inside a make; with {make} (the make's id) a path from the top of the same page; or, with
     # model_url, a path on that page
     models: str = ""
+    # models listed inside another ("X5" in "Série X"): a path with {make} and {model} on the page of `models`.
+    # Such a one fills {model} with its own id and {group} with the other's; {group} is empty for the rest.
+    parts: str = ""
     model_url: str | None = None  # a page per make, with {make}, when models show only once a make is chosen
     model_source: Source | None = None  # default: as for makes
     model_label: str | None = None  # default: as for makes

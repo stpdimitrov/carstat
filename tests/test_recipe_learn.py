@@ -15,7 +15,7 @@ from carstat.recipes import ai as ai_module
 from carstat.recipes import load, replay
 from carstat.recipes.ai import AIError, MessagesAI, make_ai
 from carstat.recipes.learn import learn
-from carstat.recipes.model import Name, SiteRecipe, UnknownModel, dig, norm, read_page, resolve
+from carstat.recipes.model import Name, SiteRecipe, UnknownModel, build_url, dig, norm, read_page, resolve
 from carstat.recipes.names import _models
 from carstat.recipes.observe import describe, grep
 
@@ -648,3 +648,41 @@ async def test_a_blocked_address_is_not_tried_in_other_ways(tmp_path):
     got, model, shop, _ = await setup(tmp_path, *steps, shop=Picky())
     assert sum("max=" in u for u in shop.log) == 3
     assert "blocked 3 addresses" in got.why and "leave it" in model.told[1]
+
+
+def test_models_inside_a_group_are_searched_with_it():
+    at = {
+        "url": "https://cars.example",
+        "source": {"kind": "json"},
+        "items": "x",
+        "models": "models",
+        "parts": "parts.[of={make}/{model}].v",
+    }
+    raw = {**GOOD, "domain": "cars.example", "version": 1, "slug": None, "names_from": at}
+    raw["url"] = "https://cars.example/{make}?m={model}&g={group}"
+    recipe = SiteRecipe.model_validate(raw)
+
+    def rows(*names):
+        return [{"label": n, "id": norm(n).replace(" ", "-")} for n in names]
+
+    data = {
+        "parts": [
+            {"of": "b/serie-x", "v": rows("X5", "X5 M", "Twin")},
+            {"of": "b/serie-3", "v": rows("318", "M3", "Twin")},
+        ]
+    }
+    kids = _models(recipe, rows("Série X", "Série 3", "Isetta"), data, "b")
+    recipe = recipe.model_copy(
+        update={"names": {"BMW": Name(slots={"make": "b"}, expect={"make": "BMW"}, children=kids)}}
+    )
+    for asked, query, expect in (
+        ("BMW X5", "m=x5&g=serie-x", {"model": "X5"}),
+        ("BMW X5 M", "m=x5-m&g=serie-x", {"model": "X5 M"}),
+        ("BMW 3 Series", "m=serie-3&g=", {"group": "Série 3"}),
+        ("BMW Isetta", "m=isetta&g=", {"model": "Isetta"}),
+    ):
+        slots, says = resolve(recipe, parse(asked))[0]
+        assert build_url(recipe, slots, parse(asked)).endswith("?" + query), asked
+        assert says == {"make": "BMW", **expect}
+    with pytest.raises(UnknownModel):  # in two groups: one of them would miss entries
+        resolve(recipe, parse("BMW Twin"))

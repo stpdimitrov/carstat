@@ -5,7 +5,7 @@ CARSTAT_LLM_PROVIDER=claude-code for the machine owner's own Claude Code sign-in
     uv run python scripts/recipe_learn_live.py donedeal.ie           # one site
     uv run python scripts/recipe_learn_live.py --home /tmp/learned   # where recipes are kept
 
-Per site: the model sets it up with 3 test searches, then 4 other searches run twice without the model, two of them
+Per site: the model sets it up with 3 test searches, then 5 other searches run twice without the model, two of them
 to the last page, and the first, middle and last entry of each are opened. Only then the recipe is kept in
 <home>/recipes. The stealth route and its challenge solver are never used.
 """
@@ -39,6 +39,7 @@ FRESH = [  # (search, pages; 0 = all of them)
     ("Audi A4 from 2017 to 2020", 2),
     ("Toyota Corolla from 2019 to 2022", 0),
     ("Alfa Romeo Giulietta from 2014 to 2018", 0),  # a make of two words
+    ("BMW 3 Series from 2017 to 2019", 2),  # many sites keep it as a group of models, under a name of their own
 ]
 
 
@@ -96,7 +97,7 @@ async def one(router: Router, settings: Settings, site: str) -> bool:
                 "sample": items[:1],
             }
             print(json.dumps(row, ensure_ascii=False), flush=True)
-    ok = ok and answered >= len(FRESH)  # at least half of the searches gave entries
+    ok = ok and answered > len(FRESH)  # at least half of the searches gave entries
     if ok and (recipe := load(site, trial)):
         print(f"{site}: saved {save(recipe, settings.home)}")
     print(f"{site}: {'PASS' if ok else 'FAIL'}", flush=True)

@@ -61,17 +61,34 @@ def _plain(names: list[str]) -> dict[str, str]:
     return {n: b if seen.count(norm(b)) == 1 else n for n, b in bare.items()}
 
 
-def _models(recipe: SiteRecipe, rows: list[Any]) -> dict[str, Name]:
+def _models(recipe: SiteRecipe, rows: list[Any], data: Any = None, make: str = "") -> dict[str, Name]:
     at = recipe.names_from
     assert at is not None
     label, ident = at.model_label or at.label, at.model_id or at.id
     html = (at.model_source or at.source).kind == "html"
-    found: dict[str, str] = {}
-    for row in rows:
-        if got := _pair(row, label, ident, html):
-            found.setdefault(*got)
-    plain = _plain(list(found))
-    return {plain[n]: Name(slots={"model": value}, expect={"model": plain[n]}) for n, value in found.items()}
+
+    def listed(rows: list[Any], more: dict[str, str]) -> dict[str, Name]:
+        found: dict[str, str] = {}
+        for row in rows:
+            if got := _pair(row, label, ident, html):
+                found.setdefault(*got)
+        plain = _plain(list(found))
+        return {plain[n]: Name(slots={"model": v, **more}, expect={"model": plain[n]}) for n, v in found.items()}
+
+    if not at.parts:
+        return listed(rows, {})
+    models = listed(rows, {"group": ""})
+    parts: list[tuple[str, Name]] = []
+    for name in list(models.values()):
+        group = name.slots["model"]
+        inside = dig(data, at.parts.replace("{make}", make).replace("{model}", group))
+        if isinstance(inside, list) and (kids := listed(inside, {"group": group})):
+            parts += kids.items()
+            # its entries name the part, so only the field with the group's own name can say they fit
+            name.expect = {"group": name.expect["model"]}
+    # a part listed in two groups would find only some of its entries: that name stays unknown
+    said = [norm(n) for n, _ in parts] + [norm(n) for n in models]
+    return models | {n: part for n, part in parts if said.count(norm(n)) == 1}
 
 
 async def _open(router: Router, recipe: SiteRecipe, req: FetchRequest, url: str) -> bytes:
@@ -105,7 +122,7 @@ async def complete(
                             f"models from the others, as in [kind=..&key={got[1]}]"
                         )
                     inside = dig(row if own else data, path)
-                kids = _models(recipe, inside) if isinstance(inside, list) else {}
+                kids = _models(recipe, inside, data, got[1]) if isinstance(inside, list) else {}
                 names.setdefault(got[0], Name(slots={"make": got[1]}, expect={"make": got[0]}, children=kids))
         if not names:
             raise RecipeError(f"no names at '{at.items}' on {at.url}")
@@ -114,7 +131,9 @@ async def complete(
         make = hit[0]
         url = at.model_url.replace("{make}", quote(make.slots["make"], safe=""))
         page = await _open(router, recipe, req, url)
-        kids = _models(recipe, _rows(at.model_source or at.source, page, at.models))
+        source, ident = at.model_source or at.source, make.slots["make"]
+        data = page_data(source, page) if at.parts and source.kind != "html" else None
+        kids = _models(recipe, _rows(source, page, at.models.replace("{make}", ident)), data, ident)
         if not kids:
             raise RecipeError(f"the {len(names)} makes are right, keep them; but no models at '{at.models}' on {url}")
         names = {k: n.model_copy(update={"children": kids}) if n is make else n for k, n in names.items()}

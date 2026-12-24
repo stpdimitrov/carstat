@@ -1,7 +1,7 @@
 {
   "domain": "standvirtual.com",
-  "version": 1,
-  "url": "https://www.standvirtual.com/carros/{make}/{model}",
+  "version": 2,
+  "url": "https://www.standvirtual.com/carros/{make}?search%5Bfilter_enum_model%5D={model}&search%5Bfilter_enum_engine_code%5D={group}",
   "ranges": {
     "year_min": "search[filter_float_first_registration_year:from]",
     "year_max": "search[filter_float_first_registration_year:to]",
@@ -27,7 +27,8 @@
     "model": "node.parameters.[key=model].displayValue",
     "mileage": "node.parameters.[key=mileage].value",
     "fuel": "node.parameters.[key=fuel_type].displayValue",
-    "location": "node.location.city.name"
+    "location": "node.location.city.name",
+    "group": "node.parameters.[key=engine_code].displayValue"
   },
   "names_from": {
     "url": "https://www.standvirtual.com/",
@@ -37,6 +38,8 @@
     },
     "items": "props.pageProps.screenComponentsFilters.states.[filterId=filter_enum_make].values.*.values",
     "label": "name",
-    "models": "props.pageProps.screenComponentsFilters.states.[filterId=filter_enum_model&conditions/0/filterId=filter_enum_make&conditions/0/value={make}].values.*.values"
+    "models": "props.pageProps.urqlState.*.data.filters.states.[filterId=filter_enum_model&conditions/0/filterId=filter_enum_make&conditions/0/value={make}].values.*.values",
+    "model_url": "https://www.standvirtual.com/carros/{make}",
+    "parts": "props.pageProps.urqlState.*.data.filters.states.[filterId=filter_enum_engine_code&conditions/0/filterId=filter_enum_make&conditions/0/value={make}&conditions/1/value={model}].values.*.values"
   }
 }

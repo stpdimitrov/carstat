@@ -215,6 +215,8 @@ class Learner:
             raise RecipeError("url needs both {make} and {model}")
         if (at is None) == (recipe.slug is None):
             raise RecipeError('give exactly one of "slug" and "names_from"')
+        if at and at.parts and not ("{group}" in recipe.url and "group" in recipe.fields):
+            raise RecipeError("names_from.parts needs {group} in the url and fields.group, the group an entry is in")
         if recipe.route == "stealth":
             raise RecipeError('route is "http" or "browser"')
         for url in (recipe.url, *((at.url, at.model_url) if at else ())):
