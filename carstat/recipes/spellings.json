@@ -1,10 +1,16 @@
-[
-  ["volkswagen", "vw"],
-  ["mercedes benz", "mercedes"],
-  ["alfa romeo", "alfa"],
-  ["land rover", "landrover"],
-  ["aston martin"],
-  ["rolls royce"],
-  ["chevrolet", "chevy"],
-  ["ds automobiles", "ds"]
-]
+{
+  "groups": [
+    ["volkswagen", "vw"],
+    ["mercedes benz", "mercedes"],
+    ["alfa romeo", "alfa"],
+    ["land rover", "landrover"],
+    ["aston martin"],
+    ["rolls royce"],
+    ["chevrolet", "chevy"],
+    ["ds automobiles", "ds"]
+  ],
+  "patterns": [
+    ["{} series", "{} serie", "{} serija", "{}er", "series {}", "serie {}", "serien {}", "serija {}", "rada {}"],
+    ["{} class", "{} klasse", "{} klass", "{} klasa", "class {}", "classe {}", "clase {}", "klasa {}", "trida {}"]
+  ]
+}

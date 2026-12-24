@@ -1,0 +1,42 @@
+{
+  "domain": "standvirtual.com",
+  "version": 1,
+  "url": "https://www.standvirtual.com/carros/{make}/{model}",
+  "ranges": {
+    "year_min": "search[filter_float_first_registration_year:from]",
+    "year_max": "search[filter_float_first_registration_year:to]",
+    "price_min": "search[filter_float_price:from]",
+    "price_max": "search[filter_float_price:to]"
+  },
+  "paging": {
+    "param": "page",
+    "size": 32
+  },
+  "source": {
+    "kind": "script",
+    "name": "__NEXT_DATA__"
+  },
+  "items": "props.pageProps.urqlState.*.data.advertSearch.edges",
+  "total": "props.pageProps.urqlState.*.data.advertSearch.totalCount",
+  "fields": {
+    "title": "node.title",
+    "url": "node.url",
+    "year": "node.parameters.[key=first_registration_year].displayValue|node.parameters.[key=first_registration_year].value",
+    "price": "node.price.amount.value",
+    "make": "node.parameters.[key=make].displayValue",
+    "model": "node.parameters.[key=model].displayValue",
+    "mileage": "node.parameters.[key=mileage].value",
+    "fuel": "node.parameters.[key=fuel_type].displayValue",
+    "location": "node.location.city.name"
+  },
+  "names_from": {
+    "url": "https://www.standvirtual.com/",
+    "source": {
+      "kind": "script",
+      "name": "__NEXT_DATA__"
+    },
+    "items": "props.pageProps.screenComponentsFilters.states.[filterId=filter_enum_make].values.*.values",
+    "label": "name",
+    "models": "props.pageProps.screenComponentsFilters.states.[filterId=filter_enum_model&conditions/0/filterId=filter_enum_make&conditions/0/value={make}].values.*.values"
+  }
+}

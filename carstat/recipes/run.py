@@ -49,6 +49,7 @@ async def replay(
             status=status, domain=recipe.domain, attempts=attempts, meta={**meta, "site_search": why, **reasons}
         )
 
+    f, exact = _round_prices(f), f
     try:
         recipe = await complete(router, recipe, req, f, home)
         ways = resolve(recipe, f)
@@ -162,16 +163,38 @@ async def replay(
         ), first_url
     if len(seen) < expected * MIN_COVERAGE - len(bad):
         return stop(JobStatus.NEEDS_REVIEW, f"{note}: entries are missing or pages repeat"), first_url
+    found = [i for i in seen.values() if _priced(i, exact)] if f != exact else list(seen.values())
+    if len(found) < len(seen):
+        note += f"; {len(seen) - len(found)} left out for their price"
+        if not found:
+            return stop(JobStatus.NO_DATA, f"{note}: none in the range"), first_url
     return (
         last.model_copy(
             update={
-                "data": {"items": list(seen.values()), "source": "recipe"},
+                "data": {"items": found, "source": "recipe"},
                 "attempts": attempts,
                 "meta": {**meta, "final_url": first_url, "site_search": note, "misfits": bad[:5]},
             }
         ),
         first_url,
     )
+
+
+def _round_prices(f: Filters) -> Filters:
+    """The range as a site's own menu would have it (16,995 -> up to 17,000): some refuse any other number."""
+
+    def near(v: float | None, up: bool) -> float | None:
+        if v is None or v < 100:
+            return v
+        step = 10.0 ** (len(str(int(v))) - 2)
+        return (math.ceil(v / step) if up else math.floor(v / step)) * step
+
+    return f.model_copy(update={"price_min": near(f.price_min, False), "price_max": near(f.price_max, True)})
+
+
+def _priced(item: dict[str, Any], f: Filters) -> bool:
+    p = item.get("price")
+    return isinstance(p, int | float) and (f.price_min or 0) <= p <= (f.price_max or math.inf)
 
 
 async def _known(router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filters) -> bool:

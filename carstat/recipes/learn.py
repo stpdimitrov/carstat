@@ -21,7 +21,7 @@ from lxml import html as lxml_html
 from pydantic import ValidationError
 
 from carstat.adapters.scrapling.fetchers import landed_elsewhere
-from carstat.core.models import FetchRequest, FetchResult, JobStatus, Route
+from carstat.core.models import FetchRequest, FetchResult, JobStatus, Outcome, Route
 from carstat.core.router import Router
 from carstat.discovery.query import Filters, parse
 from carstat.recipes import run
@@ -32,10 +32,15 @@ from carstat.recipes.observe import describe, grep, script_addresses
 
 log = logging.getLogger(__name__)
 MAX_STEPS = 16
+MAX_REFUSED = 3  # blocked addresses before a setup stops
 MAX_SCRIPTS = 30
 FULL_PAGES = 3  # page summaries kept whole in the conversation; older ones are cut
 
 SYSTEM = (Path(__file__).parent / "setup_prompt.md").read_text()
+
+
+class SiteRefuses(Exception):
+    """The site blocks us: stop, don't look for a way around."""
 
 
 class _Session:
@@ -46,6 +51,7 @@ class _Session:
         self.seen: dict[tuple[str | None, Route | None], FetchResult] = {}
         self.tested: list[tuple[str, FetchResult]] = []  # pages of the current test
         self.moved = False  # an address asked for landed on another one
+        self.refused: dict[str, FetchResult] = {}  # addresses the site blocked: never asked again, by any route
 
     def own(self, url: str) -> bool:
         parts = urlsplit(url)
@@ -56,6 +62,11 @@ class _Session:
         assert req.url
         if not self.own(req.url):
             raise RecipeError(f"{req.url} is not on {self.site}")
+        parts = urlsplit(req.url)
+        same = parts._replace(query="&".join(sorted(parts.query.split("&")))).geturl()
+        if same in self.refused:
+            self.tested.append((req.url, self.refused[same]))
+            return self.refused[same]
         key = (req.url, req.start_route)
         if key not in self.seen:
             if self.seen:
@@ -63,6 +74,10 @@ class _Session:
             res = await self.router.fetch(req)
             if res.status != JobStatus.DONE:
                 self.tested.append((req.url, res))
+                if any(a.outcome == Outcome.BLOCKED for a in res.attempts):
+                    self.refused[same] = res
+                    if len(self.refused) >= MAX_REFUSED:
+                        raise SiteRefuses(f"the site blocked {len(self.refused)} addresses: {', '.join(self.refused)}")
                 return res
             self.seen[key] = res
             final = str(res.meta.get("final_url") or req.url)
@@ -167,6 +182,8 @@ class Learner:
     def _page(self, url: str, res: FetchResult) -> str:
         if not res.raw or res.status != JobStatus.DONE:
             tried = "; ".join(f"{a.route.label}: {a.outcome.value} {a.detail or ''}"[:120] for a in res.attempts[-3:])
+            if any(a.outcome == Outcome.BLOCKED for a in res.attempts):
+                tried += "; the site refuses this address, so leave it: don't try it again in another form"
             return f"{url} did not open ({res.status.value}; {tried})"
         final = str(res.meta.get("final_url") or url)
         for s in script_addresses(res.raw, final):
@@ -366,7 +383,11 @@ class Learner:
             if step["action"] == "give_up":
                 out.why = f"the model gave up: {str(step.get('why'))[:300]}"
                 return out
-            recipe, reply = await self._do(step)
+            try:
+                recipe, reply = await self._do(step)
+            except SiteRefuses as e:
+                out.why = str(e)
+                return out
             if recipe is not None:
                 old = load(self.site, home)
                 recipe = out.recipe = recipe.model_copy(update={"version": old.version + 1 if old else 1})

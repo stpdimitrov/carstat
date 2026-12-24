@@ -23,7 +23,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from carstat.discovery.query import Filters
 
 SITES = Path(__file__).parent / "sites"
-SPELLINGS = Path(__file__).parent / "spellings.json"  # groups of names that mean the same
+# groups of names that mean the same, and patterns that do ("3 series", "serie 3"); {} is a short code
+SPELLINGS = Path(__file__).parent / "spellings.json"
 RANGES = ("year_min", "year_max", "price_min", "price_max")
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 LINK = "link:"  # "link:id": the page's own link that holds the entry's id
@@ -117,13 +118,23 @@ def norm(text: Any) -> str:
     return " ".join(re.findall(r"[^\W_]+", "".join(c for c in s if not unicodedata.combining(c))))
 
 
-_GROUPS = [[norm(x) for x in g] for g in json.loads(SPELLINGS.read_text())]
+_SPELLED = json.loads(SPELLINGS.read_text())
+_GROUPS = [[norm(x) for x in g] for g in _SPELLED["groups"]]
+_PATTERNS = [[(p, re.compile(p.replace("{}", "([a-z0-9]{1,3})"))) for p in ps] for ps in _SPELLED["patterns"]]
 
 
 def spellings(text: str) -> list[str]:
     """A name and the other ways of writing it ("vw", "volkswagen")."""
     said = norm(text)
-    return next((g for g in _GROUPS if said in g), [said])
+    if group := next((g for g in _GROUPS if said in g), None):
+        return group
+    for patterns in _PATTERNS:
+        if m := next((m for _p, rx in patterns if (m := rx.fullmatch(said))), None):
+            code = m.group(1)
+            # a code of letters says it all by itself ("GLE"); one sign ("C", "3") doesn't
+            alone = [code] if len(code) > 1 and code.isalpha() else []
+            return list(dict.fromkeys([said, *(p.replace("{}", code) for p, _rx in patterns), *alone]))
+    return [said]
 
 
 def _file(folder: Path, domain: str) -> Path:
@@ -183,16 +194,22 @@ def _by_slug(recipe: SiteRecipe, words: list[str]) -> list[Slots]:
     return out
 
 
+def asked(f: Filters) -> str:
+    """The words as typed: `words` leaves out single letters ("Model S", "C-Class")."""
+    typed = norm(f.text)
+    return typed if f.words and {norm(w) for w in f.words} <= set(typed.split()) else norm(" ".join(f.words))
+
+
 def resolve(recipe: SiteRecipe, f: Filters) -> list[Slots]:
     """The ways to fill the address for the words asked. Every word has to be used."""
-    words, names = norm(" ".join(f.words)), recipe.names
+    words, names = asked(f), recipe.names
     if not names:
         return _by_slug(recipe, words.split())
     slots: dict[str, str] = {}
     expect: dict[str, str] = {}
     while names:
         if slots and not words:
-            raise RecipeError(f"the {recipe.domain} recipe needs a model too, not only '{norm(' '.join(f.words))}'")
+            raise RecipeError(f"the {recipe.domain} recipe needs a model too, not only '{asked(f)}'")
         got = _take(words, names)
         if got is None:
             has = ", ".join(list(names)[:12]) + (" ..." if len(names) > 12 else "")

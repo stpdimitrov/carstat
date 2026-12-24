@@ -14,7 +14,20 @@ from lxml.cssselect import CSSSelector
 from carstat.core.models import FetchRequest, JobStatus, Route
 from carstat.core.router import Router
 from carstat.discovery.query import Filters
-from carstat.recipes.model import Name, RecipeError, SiteRecipe, Source, _css, _take, dig, fits, norm, page_data, save
+from carstat.recipes.model import (
+    Name,
+    RecipeError,
+    SiteRecipe,
+    Source,
+    _css,
+    _take,
+    asked,
+    dig,
+    fits,
+    norm,
+    page_data,
+    save,
+)
 
 _COUNT = re.compile(r"\s*[(\[]\s*[\d.,\s]+[)\]]\s*$")  # "Octavia (1 981)"
 
@@ -41,16 +54,24 @@ def _pair(row: Any, label: str, ident: str, html: bool) -> tuple[str, str] | Non
     return text, str(value)
 
 
+def _plain(names: list[str]) -> dict[str, str]:
+    """name -> the name without a remark in brackets ("911 (All)" -> "911"), when no other has that one."""
+    bare = {n: re.sub(r"\s*\([^()]*\)\s*$", "", n) or n for n in names}
+    seen = [norm(b) for b in bare.values()]
+    return {n: b if seen.count(norm(b)) == 1 else n for n, b in bare.items()}
+
+
 def _models(recipe: SiteRecipe, rows: list[Any]) -> dict[str, Name]:
     at = recipe.names_from
     assert at is not None
     label, ident = at.model_label or at.label, at.model_id or at.id
     html = (at.model_source or at.source).kind == "html"
-    out: dict[str, Name] = {}
+    found: dict[str, str] = {}
     for row in rows:
         if got := _pair(row, label, ident, html):
-            out.setdefault(got[0], Name(slots={"model": got[1]}, expect={"model": got[0]}))
-    return out
+            found.setdefault(*got)
+    plain = _plain(list(found))
+    return {plain[n]: Name(slots={"model": value}, expect={"model": plain[n]}) for n, value in found.items()}
 
 
 async def _open(router: Router, recipe: SiteRecipe, req: FetchRequest, url: str) -> bytes:
@@ -88,7 +109,7 @@ async def complete(
                 names.setdefault(got[0], Name(slots={"make": got[1]}, expect={"make": got[0]}, children=kids))
         if not names:
             raise RecipeError(f"no names at '{at.items}' on {at.url}")
-    hit = _take(norm(" ".join(f.words)), names)
+    hit = _take(asked(f), names)
     if at.model_url and hit and hit[1] and not hit[0].children:
         make = hit[0]
         url = at.model_url.replace("{make}", quote(make.slots["make"], safe=""))

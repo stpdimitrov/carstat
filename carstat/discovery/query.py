@@ -108,7 +108,7 @@ def merge(parsed: Filters, given: Filters | None) -> Filters:
     """Explicit filters from the request win field by field over what was parsed from the text."""
     if given is None:
         return parsed
-    data = parsed.model_dump()
+    data = parsed.model_dump() | ({} if given.words else {"text": parsed.text})
     for k, v in given.model_dump(exclude_defaults=True).items():
         data[k] = [w.lower() for w in v] if k == "words" else v
     return Filters(**data)

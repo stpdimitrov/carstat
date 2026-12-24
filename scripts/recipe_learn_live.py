@@ -87,6 +87,7 @@ async def one(router: Router, settings: Settings, site: str) -> bool:
                 "query": query,
                 "verdict": "pass" if good else "refused" if refused else "FAIL",
                 "items": len(items),
+                "from_search": sum("from_search" in x for x in items),
                 "completeness": res.meta.get("completeness"),
                 "all_pages": res.meta.get("pages_complete"),
                 "url": url,

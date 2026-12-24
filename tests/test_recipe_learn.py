@@ -15,7 +15,8 @@ from carstat.recipes import ai as ai_module
 from carstat.recipes import load, replay
 from carstat.recipes.ai import AIError, MessagesAI, make_ai
 from carstat.recipes.learn import learn
-from carstat.recipes.model import SiteRecipe, dig, norm, read_page, resolve
+from carstat.recipes.model import Name, SiteRecipe, UnknownModel, dig, norm, read_page, resolve
+from carstat.recipes.names import _models
 from carstat.recipes.observe import describe, grep
 
 QUERIES = ["Skoda Octavia from 2018 to 2022", "VW Golf from 2018 to 2022", "Land Rover Defender from 2018 to 2022"]
@@ -280,6 +281,7 @@ def test_words_become_slugs_in_the_ways_a_site_may_write_them():
     assert {s["make"] for s, _ in resolve(recipe, parse("VW Golf"))} == {"vw", "volkswagen"}
     tries = [(s["make"], s["model"]) for s, _ in resolve(recipe, parse("Tesla Model 3"))]
     assert tries[0] == ("tesla", "model-3")
+    assert resolve(recipe, parse("Tesla Model S from 2018 to 2020"))[0][0]["model"] == "model-s"
 
 
 def test_the_page_summary_shows_data_names_and_parameters():
@@ -589,3 +591,60 @@ async def test_makes_and_models_may_come_from_different_kinds_of_page(tmp_path):
     got, model, *_ = await setup(tmp_path, wrong, right, shop=Api(), queries=QUERIES[:1])
     assert "makes are right" in model.told[1] and "names at 'all'" in model.told[1]
     assert got.recipe is not None, got.steps
+
+
+def test_everyday_names_find_the_sites_own():
+    states = {
+        "BMW": ["Série 3", "Série X"],
+        "Mercedes-Benz": ["Classe C", "Classe GLE", "Classe CL", "Classe CLA"],
+        "Porsche": ["911 (Todos)", "912", "Cayenne", "Cayenne Coupé"],
+    }
+    recipe = SiteRecipe.model_validate({**GOOD, "domain": "cars.example", "version": 1, "slug": None})
+    at = {"url": "https://cars.example", "source": {"kind": "json"}, "items": "x"}
+    recipe = SiteRecipe.model_validate({**recipe.model_dump(exclude_none=True), "names_from": at})
+    names = {}
+    for make, known in states.items():
+        kids = _models(recipe, [{"label": n, "id": norm(n)} for n in known])
+        names[make] = Name(slots={"make": make}, expect={"make": make}, children=kids)
+    recipe = recipe.model_copy(update={"names": names})
+    for asked, model in (
+        ("BMW 3 Series", "serie 3"),
+        ("BMW 3er", "serie 3"),
+        ("Mercedes C-Class", "classe c"),
+        ("Mercedes-Benz GLE", "classe gle"),
+        ("Mercedes CLA", "classe cla"),
+        ("Porsche 911", "911 todos"),
+        ("Porsche Cayenne Coupe", "cayenne coupe"),
+        ("BMW Série X", "serie x"),
+    ):
+        assert resolve(recipe, parse(asked))[0][0]["model"] == model, asked
+    for asked in ("BMW X5", "BMW 320d", "Mercedes C"):
+        with pytest.raises(UnknownModel):
+            resolve(recipe, parse(asked))
+
+
+async def test_a_price_goes_to_the_site_as_a_round_number_and_is_exact_in_the_result(tmp_path):
+    shop, recipe = Shop(), SiteRecipe.model_validate({**GOOD, "domain": "cars.example", "version": 1})
+    q = "Skoda Octavia under 16995"
+    res, _ = await replay(
+        Router([shop], MemoryProfileStore()), recipe, FetchRequest(site="cars.example", query=q), parse(q)
+    )
+    assert "max=17000" in shop.log[0] and res.status == JobStatus.DONE
+    assert max(i["price"] for i in res.data["items"]) == 16900 and "1 left out" in res.meta["site_search"]
+
+
+async def test_a_blocked_address_is_not_tried_in_other_ways(tmp_path):
+    class Picky(Shop):
+        async def run(self, req, profile):
+            if "max=" in req.url:
+                self.log.append(req.url)
+                return AdapterResult(outcome=Outcome.BLOCKED, detail="403", status_code=403, raw=b"no")
+            return await super().run(req, profile)
+
+    def look(query, **kw):
+        return {"action": "open", "url": f"/cars/skoda/octavia?{query}", **kw}
+
+    steps = [look("max=1&p=1"), look("p=1&max=1"), look("max=1&p=1", route="browser"), look("max=2"), look("max=3")]
+    got, model, shop, _ = await setup(tmp_path, *steps, shop=Picky())
+    assert sum("max=" in u for u in shop.log) == 3
+    assert "blocked 3 addresses" in got.why and "leave it" in model.told[1]
