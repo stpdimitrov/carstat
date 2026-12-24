@@ -45,9 +45,10 @@ def _models(recipe: SiteRecipe, rows: list[Any]) -> dict[str, Name]:
     at = recipe.names_from
     assert at is not None
     label, ident = at.model_label or at.label, at.model_id or at.id
+    html = (at.model_source or at.source).kind == "html"
     out: dict[str, Name] = {}
     for row in rows:
-        if got := _pair(row, label, ident, at.source.kind == "html"):
+        if got := _pair(row, label, ident, html):
             out.setdefault(got[0], Name(slots={"model": got[1]}, expect={"model": got[0]}))
     return out
 
@@ -91,9 +92,10 @@ async def complete(
     if at.model_url and hit and hit[1] and not hit[0].children:
         make = hit[0]
         url = at.model_url.replace("{make}", quote(make.slots["make"], safe=""))
-        kids = _models(recipe, _rows(at.source, await _open(router, recipe, req, url), at.models))
+        page = await _open(router, recipe, req, url)
+        kids = _models(recipe, _rows(at.model_source or at.source, page, at.models))
         if not kids:
-            raise RecipeError(f"no models at '{at.models}' on {url}")
+            raise RecipeError(f"the {len(names)} makes are right, keep them; but no models at '{at.models}' on {url}")
         names = {k: n.model_copy(update={"children": kids}) if n is make else n for k, n in names.items()}
     if names == recipe.names:
         return recipe

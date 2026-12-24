@@ -83,6 +83,7 @@ class NamesFrom(_Strict):
     # model_url, a path on that page
     models: str = ""
     model_url: str | None = None  # a page per make, with {make}, when models show only once a make is chosen
+    model_source: Source | None = None  # default: as for makes
     model_label: str | None = None  # default: as for makes
     model_id: str | None = None
 
@@ -429,6 +430,28 @@ def read_page(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], in
             if isinstance(item[k], str) and item[k].isdecimal():
                 item[k] = int(item[k])
     return out, total
+
+
+def others(recipe: SiteRecipe, expect: dict[str, str]) -> list[str]:
+    """The site's other names, to spot an entry that names something else than was asked."""
+    asked = {s for text in expect.values() for s in spellings(text)}
+    names = [k for k in recipe.names if not asked & set(spellings(k))]
+    names += [c for k, n in recipe.names.items() if k not in names for c in n.children]
+    said = {s for n in names for s in spellings(n)} - asked
+    return [s for s in said if len(s) > 2 and re.search("[a-z]{3}", s)]
+
+
+def unnamed(item: dict[str, Any], expect: dict[str, str], other: list[str]) -> list[str]:
+    """Asked fields an entry simply doesn't state (people leave the make out of a title), when it names nothing else.
+
+    Only for a search made with the site's own names: the site then says what the entry is.
+    """
+    if not other or not item.get("title"):
+        return []
+    title = f" {norm(item['title'])} "
+    if any(f" {o} " in title for o in other):
+        return []
+    return [k for k, text in expect.items() if not item.get(k) and not any(f" {s} " in title for s in spellings(text))]
 
 
 def misfit(item: dict[str, Any], f: Filters, expect: dict[str, str], slack: int = 0) -> str | None:

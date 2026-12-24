@@ -522,3 +522,70 @@ async def test_no_results_are_believed_only_for_a_name_the_site_knows(tmp_path):
     ):
         res, _ = await replay(router, recipe, FetchRequest(site="cars.example", query=query), parse(query))
         assert res.status == status, res.meta
+
+
+async def test_a_title_without_the_make_is_accepted_only_after_a_search_by_the_sites_own_names(tmp_path):
+    class Sellers(Shop):
+        """Every tenth seller writes no make or model; `lie` puts another car there."""
+
+        lie = b"Lovely car, one owner"
+        every = 10
+
+        async def run(self, req, profile):
+            res = await super().run(req, profile)
+            parts = re.split(rb"(<h3>[^<]*</h3>)", res.raw)
+            for i in range(1, len(parts), 2 * self.every):
+                parts[i] = b"<h3>" + self.lie + b"</h3>"
+            res.raw = b"".join(parts)
+            return res
+
+    names = {
+        "Skoda": {"slots": {"make": "skoda"}, "expect": {"make": "Skoda"}},
+        "Ford": {"slots": {"make": "ford"}, "expect": {"make": "Ford"}},
+    }
+    octavia = {"Octavia": {"slots": {"model": "octavia"}, "expect": {"model": "Octavia"}}}
+    names["Skoda"]["children"] = octavia
+    base = {**GOOD, "domain": "cars.example", "version": 1}
+    listed = SiteRecipe.model_validate({**base, "slug": None, "names": names})
+    q = "Skoda Octavia from 2018 to 2022"
+
+    async def status(recipe, **kw):
+        shop = Sellers()
+        vars(shop).update(kw)
+        router = Router([shop], MemoryProfileStore())
+        return (await replay(router, recipe, FetchRequest(site="cars.example", query=q), parse(q)))[0]
+
+    res = await status(listed)
+    assert res.status == JobStatus.DONE, res.meta
+    assert sum("from_search" in i for i in res.data["items"]) == res.meta["total"] // 10
+    assert (await status(listed, lie=b"Ford Focus")).status == JobStatus.NEEDS_REVIEW
+    assert (await status(listed, every=1)).status == JobStatus.NEEDS_REVIEW
+    assert (await status(SiteRecipe.model_validate(base))).status == JobStatus.NEEDS_REVIEW  # words, not its names
+
+
+async def test_makes_and_models_may_come_from_different_kinds_of_page(tmp_path):
+    class Api(Shop):
+        async def run(self, req, profile):
+            path = urlsplit(req.url).path
+            if path == "/names":
+                raw = b'<html><script id="d">{"m": [{"id": "skoda", "name": "Skoda"}]}</script></html>'
+            elif path == "/api/skoda":
+                known = ["Citigo", "Enyaq", "Fabia", "Felicia", "Kamiq", "Karoq", "Kodiaq", "Octavia", "Superb"]
+                raw = json.dumps({"all": [{"id": n.lower(), "name": n} for n in known]}).encode()
+            else:
+                return await super().run(req, profile)
+            return AdapterResult(outcome=Outcome.OK, status_code=200, final_url=req.url, raw=raw)
+
+    names = {
+        "url": "https://cars.example/names",
+        "source": {"kind": "script", "name": "d"},
+        "items": "m",
+        "label": "name",
+        "model_url": "https://cars.example/api/{make}",
+        "model_source": {"kind": "json"},
+    }
+    wrong = submit(slug=None, names_from={**names, "models": "every"})
+    right = submit(slug=None, names_from={**names, "models": "all"})
+    got, model, *_ = await setup(tmp_path, wrong, right, shop=Api(), queries=QUERIES[:1])
+    assert "makes are right" in model.told[1] and "names at 'all'" in model.told[1]
+    assert got.recipe is not None, got.steps

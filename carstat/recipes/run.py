@@ -14,10 +14,21 @@ from typing import Any
 from carstat.core.models import Attempt, FetchRequest, FetchResult, JobStatus, Route
 from carstat.core.router import Router
 from carstat.discovery.query import Filters
-from carstat.recipes.model import RecipeError, SiteRecipe, build_url, misfit, page_on, read_page, resolve
+from carstat.recipes.model import (
+    RecipeError,
+    SiteRecipe,
+    build_url,
+    misfit,
+    others,
+    page_on,
+    read_page,
+    resolve,
+    unnamed,
+)
 from carstat.recipes.names import complete
 
 MIN_FIT = 0.95  # share of entries that must be what was asked
+MAX_UNNAMED = 0.3  # share of entries that may leave the make or model out of their title
 MIN_COVERAGE = 0.95  # share of the entries the fetched pages should hold (from the site's own total)
 PAGE_PAUSE_S = 1.0
 
@@ -53,7 +64,7 @@ async def replay(
     slots, expect, first_url = *ways[0], urls[0]
     seen: dict[str, dict[str, Any]] = {}
     bad: list[str] = []
-    rows = 0
+    rows = unsure = 0
     total: int | None = None
     per_page = recipe.paging.size
     last: FetchResult | None = None
@@ -91,7 +102,14 @@ async def replay(
                 slots, expect, first_url = next_way(str(e))
                 continue
             return stop(JobStatus.NEEDS_REVIEW, f"{first_url} page {page}: {e}"), first_url
-        whys = [misfit(item, f, expect, recipe.year_slack) for item in items]
+        other = others(recipe, expect)
+        whys = []
+        for item in items:
+            silent = unnamed(item, expect, other)
+            whys.append(misfit(item, f, {k: v for k, v in expect.items() if k not in silent}, recipe.year_slack))
+            if silent:
+                item["from_search"] = silent  # not in the entry itself: known only from the site's filter
+                unsure += whys[-1] is None
         if another and (not items or sum(w is None for w in whys) < len(items) * MIN_FIT):
             # the words read another way ("land rover" + "defender"): the entries' own fields decide
             wrong = [w for w in whys if w]
@@ -137,6 +155,11 @@ async def replay(
     note = f"{first_url}: {len(seen)} of {expected} expected on {pages} page(s), {known}, {len(bad)} misfits"
     if (rows - len(bad)) / rows < MIN_FIT:
         return stop(JobStatus.NEEDS_REVIEW, f"{note}: {bad[0]}"), first_url
+    if unsure > rows * MAX_UNNAMED:
+        why = f"{unsure} of {rows} entries don't name what was asked: nothing shows the site filters on it"
+        return stop(
+            JobStatus.NEEDS_REVIEW, f"{note}: {why}; give fields.make and fields.model if they exist"
+        ), first_url
     if len(seen) < expected * MIN_COVERAGE - len(bad):
         return stop(JobStatus.NEEDS_REVIEW, f"{note}: entries are missing or pages repeat"), first_url
     return (

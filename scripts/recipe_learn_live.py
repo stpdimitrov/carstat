@@ -47,7 +47,7 @@ async def one(router: Router, settings: Settings, site: str) -> bool:
     trial = settings.home / "trial"  # a recipe goes live only after the searches below
     ai, t = make_ai(settings), time.monotonic()
     try:
-        got = await learn(router, ai, site, SETUP, trial)
+        got = await learn(router, ai, site, SETUP, trial, max_steps=24)
     finally:
         await ai.aclose()
     row = {
