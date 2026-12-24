@@ -324,6 +324,23 @@ def _read_html(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], A
     return rows, _css(doc, recipe.total) if recipe.total and not recipe.total_source else None
 
 
+def fits(data: Any, path: str) -> int:
+    """How many places a path with one or more [key=value] steps could mean; dig takes the first."""
+    m = _STEP.match(path)
+    head, rest = (m.group(0), path[m.end() + 1 :]) if m else (path, "")
+    if not head:
+        return int(data is not None)
+    if isinstance(data, list) and head.startswith("["):
+        wanted = [t.partition("=") for t in head[1:-1].split("&")]
+        hits = [x for x in data if all(str(dig(x, k.replace("/", "."))) == v for k, _, v in wanted)]
+        return sum(fits(x, rest) for x in hits)
+    if head == "*":
+        children = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
+        return next((n for c in children if (n := fits(c, rest))), 0)
+    found = dig(data, head)
+    return fits(found, rest) if found is not None else 0
+
+
 _STEP = re.compile(r"\[[^\]]*\]|[^.]+")
 
 
@@ -408,6 +425,9 @@ def read_page(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], in
             item["year"] = int(m.group(0)) if m else None
         if isinstance(item.get("price"), str):
             item["price"] = number(item["price"])
+        for k in item.keys() - {"title", "url", "make", "model"}:
+            if isinstance(item[k], str) and item[k].isdecimal():
+                item[k] = int(item[k])
     return out, total
 
 

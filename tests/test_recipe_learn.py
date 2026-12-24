@@ -474,6 +474,7 @@ def test_a_makes_models_are_found_in_a_list_of_filters():
     data = {"q": {"-12": {"states": states}}}
     assert dig(data, found_makes) == dig(data, makes_at)
     assert [m["name"] for m in dig(data, models_at.replace("bmw", "volkswagen"))] == ["Golf", "Polo"]
+    assert "filterId=model" in models_at  # not only the make: another filter may depend on the make too
 
 
 async def test_names_from_one_page_with_a_path_per_make(tmp_path):
@@ -496,7 +497,11 @@ async def test_names_from_one_page_with_a_path_per_make(tmp_path):
         "models": "[f=model&of={make}].v",
     }
     queries = [*QUERIES[:2], "Skoda Fabia from 2018 to 2022"]
-    got, *_ = await setup(tmp_path, submit(slug=None, names_from=names), shop=Listed(), queries=queries)
+    loose = submit(slug=None, names_from={**names, "models": "[of={make}].v"})  # seen live: an engine list came first
+    rows.insert(0, {"f": "engine", "of": "volkswagen", "v": [{"id": "tdi", "name": "TDI"}]})
+    good = submit(slug=None, names_from=names)
+    got, model, *_ = await setup(tmp_path, loose, good, shop=Listed(), queries=queries)
+    assert "fits 2 different lists for 'Volkswagen'" in model.told[1]
     assert got.recipe is not None, got.steps
     assert len(got.refused) == 1 and "fabia" in got.refused[0]  # the site's list has no Fabia: said, not guessed
 

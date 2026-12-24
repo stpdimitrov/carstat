@@ -14,7 +14,7 @@ from lxml.cssselect import CSSSelector
 from carstat.core.models import FetchRequest, JobStatus, Route
 from carstat.core.router import Router
 from carstat.discovery.query import Filters
-from carstat.recipes.model import Name, RecipeError, SiteRecipe, Source, _css, _take, dig, norm, page_data, save
+from carstat.recipes.model import Name, RecipeError, SiteRecipe, Source, _css, _take, dig, fits, norm, page_data, save
 
 _COUNT = re.compile(r"\s*[(\[]\s*[\d.,\s]+[)\]]\s*$")  # "Octavia (1 981)"
 
@@ -76,7 +76,13 @@ async def complete(
                 inside = None
                 if at.models and not at.model_url and isinstance(row, dict):
                     own = "{make}" not in at.models
-                    inside = dig(row, at.models) if own else dig(data, at.models.replace("{make}", got[1]))
+                    path = at.models.replace("{make}", got[1])
+                    if not own and (n := fits(data, path)) > 1:
+                        raise RecipeError(
+                            f"names_from.models fits {n} different lists for '{got[0]}': add what tells the list of "
+                            f"models from the others, as in [kind=..&key={got[1]}]"
+                        )
+                    inside = dig(row if own else data, path)
                 kids = _models(recipe, inside) if isinstance(inside, list) else {}
                 names.setdefault(got[0], Name(slots={"make": got[1]}, expect={"make": got[0]}, children=kids))
         if not names:

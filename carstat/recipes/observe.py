@@ -187,7 +187,13 @@ def _steps(rows: list[Any]) -> list[str]:
     for f in flats:
         one = next(((kv,) for kv in f.items() if seen[kv] == 1), None)
         two = next((p for p in combinations(f.items(), 2) if pairs[p] == 1), None)
-        out.append("[" + "&".join(f"{k}={v}" for k, v in one or two or ()) + "]" if one or two else "*")
+        if picked := one or two:
+            # with what kind of element it is (values many share): the same path then works for its siblings, where
+            # the telling value alone may fit another kind too
+            kind = [kv for kv in f.items() if seen[kv] >= 3 and kv not in picked]
+            out.append("[" + "&".join(f"{k}={v}" for k, v in [*kind[:3], *picked]) + "]")
+        else:
+            out.append("*")
     return out
 
 
