@@ -101,6 +101,8 @@ class MessagesAI:
                     return text
                 why[model] = f"HTTP {r.status_code} {_reason(data)}".strip() if r.status_code != 200 else "empty answer"
                 log.warning("model %s: %s", model, why[model])
+                if "per-day" in why[model]:  # the account's daily allowance: no other model or wait helps
+                    raise AIError(f"the daily allowance is used up: {why[model]}")
                 if r.status_code in (400, 404, 422):  # retired, or it can't take this request
                     models.remove(model)
         raise AIError("no model answered: " + "; ".join(f"{m} {w}" for m, w in why.items()))

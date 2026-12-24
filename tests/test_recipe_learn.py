@@ -340,3 +340,15 @@ async def test_the_client_says_why_there_is_no_answer():
     ai, _ = client([(429, "")] * 4)
     with pytest.raises(AIError, match=r"a:free HTTP 429; b:free HTTP 429"):
         await ai.ask("s", [])
+
+
+async def test_the_client_stops_at_the_daily_limit():
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429, json={"error": {"message": "Rate limit exceeded: free-models-per-day."}})
+
+    calls = []
+    s = Settings(_env_file=None, llm_api_key="k", llm_model="a:free", llm_fallback_models=["b:free"])
+    with pytest.raises(AIError, match="daily allowance"):
+        await MessagesAI(s, httpx.MockTransport(handler)).ask("s", [])
+    assert len(calls) == 1

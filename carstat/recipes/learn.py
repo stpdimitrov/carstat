@@ -322,6 +322,7 @@ class Learner:
                 out.path = save(recipe, home) if home else None
                 return out
             out.steps.append(f"  -> {' '.join(reply.split())[:300]}")
+            log.info("%s step %d result: %s", self.site, n, " ".join(reply.split())[:600])
             left = self.max_steps - n
             log_ += [
                 {"role": "assistant", "content": said},
