@@ -21,7 +21,6 @@ from carstat.config import Settings
 log = logging.getLogger(__name__)
 Message = dict[str, str]
 WAITS_S = (0.0, 20.0, 60.0)  # before each round over the models
-_NOT_PASSED = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE"}
 ANSWER_S = 240  # longest wait for one whole answer
 
 
@@ -67,8 +66,13 @@ class ClaudeCodeAI:
     async def ask(self, system: str, messages: Sequence[Message]) -> str:
         said = [f"<{m['role']}>\n{m['content']}\n</{m['role']}>" for m in messages]
         prompt = "\n\n".join([*said, "Give the assistant's next answer."])
-        # a key in the environment would be billed instead of the sign-in; CLAUDECODE stops a run inside a run
-        env = {k: v for k, v in os.environ.items() if k not in _NOT_PASSED}
+        # a key in the environment would be billed instead of the sign-in, and a surrounding Claude Code session
+        # leaves its own settings there
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k == "CLAUDE_CONFIG_DIR" or not k.startswith(("ANTHROPIC_", "CLAUDE"))
+        }
         args = ["-p", "--safe-mode", "--tools", "", "--no-session-persistence", "--output-format", "json"]
         t = time.monotonic()
         with tempfile.TemporaryDirectory() as empty:
