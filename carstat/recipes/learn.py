@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from lxml import etree
+from lxml import html as lxml_html
 from pydantic import ValidationError
 
 from carstat.adapters.scrapling.fetchers import landed_elsewhere
@@ -24,7 +26,7 @@ from carstat.core.router import Router
 from carstat.discovery.query import Filters, parse
 from carstat.recipes import run
 from carstat.recipes.ai import AI, AIError, Message
-from carstat.recipes.model import RecipeError, SiteRecipe, load, norm, read_page, save
+from carstat.recipes.model import LINK, RecipeError, SiteRecipe, load, norm, read_page, save
 from carstat.recipes.names import complete
 from carstat.recipes.observe import describe, grep, script_addresses
 
@@ -80,13 +82,27 @@ class Learned:
 
 async def link_problem(router: Router, item: dict[str, Any]) -> str | None:
     """Open an entry's link: None when it is that entry's own page."""
-    url, words = str(item["url"]), norm(item["title"]).split()
+    url, words, said = str(item["url"]), norm(item["title"]).split(), "nothing"
     for route in (Route.HTTP, Route.BROWSER):
         page = await router.fetch(FetchRequest(url=url, start_route=route, max_route=Route.BROWSER))
-        text = f" {norm(page.raw.decode('utf-8', 'replace'))} " if page.raw else ""
-        if page.status == JobStatus.DONE and sum(f" {w} " in text for w in words) >= len(words) * 0.6:
+        said = _headline(page.raw) if page.raw and page.status == JobStatus.DONE else said
+        if sum(f" {w} " in f" {norm(said)} " for w in words) >= len(words) * 0.5:
             return None
-    return f"{url}, which does not open the page of '{item['title']}'"
+    return f"{url}, which does not open the page of '{item['title']}' (it says '{said[:120]}')"
+
+
+def _headline(body: bytes) -> str:
+    """What a page says it is about. Its whole text won't do: a site's menu names every make."""
+    try:
+        doc = lxml_html.fromstring(body.decode("utf-8", "replace"))
+    except (ValueError, etree.ParserError):
+        return ""
+    og = doc.xpath('//meta[@property="og:title"]/@content')
+    return " | ".join(" ".join(t.split()) for t in [*doc.xpath("//title/text()"), *og, *map(_text, doc.xpath("//h1"))])
+
+
+def _text(el: Any) -> str:
+    return str(el.text_content())
 
 
 async def fetch_script(url: str) -> str:
@@ -205,7 +221,14 @@ class Learner:
             moved = recipe.model_copy(update={"paging": recipe.paging.model_copy(update={"landed": True})})
             if not (again := await run.prove(router, moved, req, first[1])):
                 recipe, problems = moved, again
-        if problems or (problems := await self._links(recipe, first[1])):
+        if not problems and (problems := await self._links(recipe, first[1])):
+            # an address built from the entry's data may lead elsewhere: try the link the page itself has for it
+            for path in re.findall(r"\{([^{}]+)\}", recipe.fields["url"]):
+                linked = recipe.model_copy(update={"fields": {**recipe.fields, "url": LINK + path}})
+                if not await self._links(linked, first[1]):
+                    recipe, problems = linked, []
+                    break
+        if problems:
             return recipe, [f"'{first[0]}': {p}" for p in problems]
         if "price_max" in recipe.ranges and (why := await self._price(recipe, first[1])):
             return recipe, [why]

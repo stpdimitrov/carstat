@@ -1,6 +1,7 @@
 """Setting up a new site: the model is scripted here; what matters is what the code accepts and refuses."""
 
 import json
+import re
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
@@ -382,3 +383,39 @@ async def test_claude_code_answers_with_the_owners_sign_in(tmp_path, monkeypatch
     assert await ask == "hello" and ai.usage.calls == 1
     seen = log.read_text()
     assert seen.startswith("key=\n") and "page text" in seen and "--safe-mode --tools  --no-session" in seen
+
+
+async def test_a_link_that_opens_the_general_list_is_replaced_by_the_pages_own(tmp_path):
+    """Seen live: /ad/<id> shows all cars (its menu names every make); the page links to /ad/<id>/<name>."""
+
+    class Data(Shop):
+        async def run(self, req, profile):
+            parts = [p for p in urlsplit(req.url).path.split("/") if p]
+            if parts[:1] == ["ad"]:
+                name = "Skoda Octavia 1.5" if len(parts) == 3 else "All cars"
+                body = f"<title>{name}</title><h1>{name}</h1><nav>Skoda Octavia</nav>".encode()
+                return AdapterResult(outcome=Outcome.OK, status_code=200, final_url=req.url, raw=body)
+            res = await super().run(req, profile)
+            if parts[:1] == ["cars"]:
+                ids = re.findall(rb"/ad/\D+(\d+)", res.raw)
+                years = re.findall(rb'class="y">(\d+)', res.raw)
+                cars = zip(ids, years, strict=True)
+                rows = [{"id": f"77{int(i):03}", "t": "Skoda Octavia 1.5", "y": int(y)} for i, y in cars]
+                total = int(re.search(rb'"count">([\d,]+)', res.raw)[1].replace(b",", b""))
+                links = "".join(f'<a class="c" href="/ad/{r["id"]}/skoda#x">x</a>' for r in rows)
+                res.raw = (
+                    f'<a href="/">x</a>{links}<script id="d">{json.dumps({"e": rows, "n": total})}</script>'.encode()
+                )
+            return res
+
+    recipe = {
+        **GOOD,
+        "ranges": {"year_min": "from", "year_max": "to"},
+        "source": {"kind": "script", "name": "d"},
+        "items": "e",
+        "total": "n",
+        "fields": {"title": "t", "url": "/ad/{id}", "year": "y"},
+    }
+    got, _model, *_ = await setup(tmp_path, {"action": "submit", "recipe": recipe}, shop=Data(), queries=QUERIES[:1])
+    assert got.recipe is not None, got.steps
+    assert got.recipe.fields["url"] == "link:id"

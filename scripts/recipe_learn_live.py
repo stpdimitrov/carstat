@@ -6,7 +6,7 @@ CARSTAT_LLM_PROVIDER=claude-code for the machine owner's own Claude Code sign-in
     uv run python scripts/recipe_learn_live.py --home /tmp/learned   # where recipes are kept
 
 Per site: the model sets it up with 3 test searches, then 3 other searches run twice without the model, one of them
-to its last page, and the first and last entry of each are opened. Only then the recipe is kept in
+to its last page, and the first, middle and last entry of each are opened. Only then the recipe is kept in
 <home>/recipes. The stealth route and its challenge solver are never used.
 """
 
@@ -69,7 +69,10 @@ async def one(router: Router, settings: Settings, site: str) -> bool:
             req = FetchRequest(site=site, query=query, max_pages=pages, max_route=Route.BROWSER)
             res, url = await replay(router, recipe, req, parse(query), home=trial)
             items = res.data["items"] if res.status == JobStatus.DONE else []
-            links = [await link_problem(router, x) for x in (items[:1] + items[-1:] if n == 1 else [])]
+            links = [
+                await link_problem(router, items[x])
+                for x in ({0, len(items) // 2, len(items) - 1} if items and n == 1 else ())
+            ]
             bad = [x for x in links if x]
             good = bool(items) and not bad
             ok &= good

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from html import unescape
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
@@ -25,6 +26,7 @@ SITES = Path(__file__).parent / "sites"
 SPELLINGS = Path(__file__).parent / "spellings.json"  # groups of names that mean the same
 RANGES = ("year_min", "year_max", "price_min", "price_max")
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+LINK = "link:"  # "link:id": the page's own link that holds the entry's id
 _URL_SAFE = "%/:=&?~#+!$,;'@()*[]"
 _SLOT = re.compile(r"\{([^{}]+)\}")
 
@@ -92,6 +94,7 @@ class SiteRecipe(_Strict):
     total: str | None = None  # the site's own result count; None: it shows none, so pages are read until they end
     total_source: Source | None = None  # when the count is kept elsewhere than the entries
     # field -> path, "a|b" (first with a value) or a template such as "/ad/{id}"
+    # url also "link:id": the link on the page that holds the entry's id
     # html: "css@attribute", "css", "@attribute"
     fields: dict[str, str]
     year_slack: int = 0  # the site filters on model year but shows the registration date
@@ -350,6 +353,15 @@ def _total(recipe: SiteRecipe, body: bytes) -> Any:
         return None
 
 
+def _hrefs(body: bytes) -> dict[str, str]:
+    """Every id-like part of the page's links -> the first link that has it."""
+    out: dict[str, str] = {}
+    for href in re.findall(r"""<a\b[^>]*?\shref=["']([^"'#]+)""", body.decode("utf-8", "replace"), re.I):
+        for part in re.findall(r"[A-Za-z0-9]*\d[A-Za-z0-9]*", href):
+            out.setdefault(part, unescape(href))
+    return out
+
+
 def read_page(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], int | None]:
     """(entries, the site's own total or None if the recipe has none).
 
@@ -364,6 +376,11 @@ def read_page(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], in
         if not isinstance(rows, list):
             raise RecipeError(f"the page no longer holds its entries at '{recipe.items}'")
         out = [{k: v for k, spec in recipe.fields.items() if (v := _value(row, spec)) is not None} for row in rows]
+        if (spec := recipe.fields.get("url", "")).startswith(LINK):
+            hrefs = _hrefs(body)
+            for item, row in zip(out, rows, strict=True):
+                if href := hrefs.get(str(_value(row, spec.removeprefix(LINK)))):
+                    item["url"] = href
     total = number(_total(recipe, body) if recipe.total_source else shown)
     if total is None and recipe.total:
         raise RecipeError(f"the page no longer shows its total at '{recipe.total}'")
