@@ -53,10 +53,11 @@ async def replay(
     slots, expect, first_url = *ways[0], urls[0]
     seen: dict[str, dict[str, Any]] = {}
     bad: list[str] = []
-    rows = total = 0
+    rows = 0
+    total: int | None = None
     per_page = recipe.paging.size
     last: FetchResult | None = None
-    landed = ""
+    landed, ended = "", False
     page, pages = 1, 1
     while page <= pages:
         if page > 1:
@@ -78,6 +79,9 @@ async def replay(
         if another and res.status in (JobStatus.NOT_FOUND, JobStatus.NO_DATA):
             slots, expect, first_url = next_way("no such page")
             continue
+        if total is None and page > 1 and res.status in (JobStatus.NOT_FOUND, JobStatus.NO_DATA):
+            pages, ended = page - 1, True  # no count to go by: the pages have ended
+            break
         if res.status != JobStatus.DONE or not res.raw:
             return stop(res.status, f"page {page} of {first_url} could not be fetched"), first_url
         try:
@@ -103,20 +107,28 @@ async def replay(
             if total == 0:
                 return stop(JobStatus.NO_DATA, f"{first_url}: the site has no results"), first_url
             if not items:
-                return stop(JobStatus.NEEDS_REVIEW, f"the site shows {total} results but page 1 has none"), first_url
-            pages = min(math.ceil(total / per_page), req.max_pages or cap, cap)
+                says = f"the site shows {total} results but page 1 has none" if total else "page 1 has no entries"
+                return stop(JobStatus.NEEDS_REVIEW, f"{first_url}: {says}"), first_url
+            pages = min(math.ceil(total / per_page) if total else cap, req.max_pages or cap, cap)
+        before = len(seen)
         rows += len(items)
         for item, why in zip(items, whys, strict=True):
             if why:
                 bad.append(why)
             else:
                 seen.setdefault(str(item["url"]), item)
+        if total is None and (len(items) < per_page or len(seen) == before):
+            if page == 2 and items and len(seen) == before:
+                return stop(JobStatus.NEEDS_REVIEW, f"{first_url}: page 2 has nothing new, pages repeat"), first_url
+            pages, ended = page, True
         page += 1
 
     assert last is not None
-    expected = min(total, pages * per_page)
-    meta |= {"total": total, "pages": list(range(1, pages + 1)), "pages_complete": pages * per_page >= total}
-    note = f"{first_url}: {len(seen)} of {expected} expected on {pages} page(s), site total {total}, {len(bad)} misfits"
+    expected = min(total, pages * per_page) if total is not None else len(seen)
+    complete_ = pages * per_page >= total if total is not None else ended
+    meta |= {"total": total, "pages": list(range(1, pages + 1)), "pages_complete": complete_}
+    known = f"site total {total}" if total is not None else "the site shows no total"
+    note = f"{first_url}: {len(seen)} of {expected} expected on {pages} page(s), {known}, {len(bad)} misfits"
     if (rows - len(bad)) / rows < MIN_FIT:
         return stop(JobStatus.NEEDS_REVIEW, f"{note}: {bad[0]}"), first_url
     if len(seen) < expected * MIN_COVERAGE - len(bad):
@@ -144,7 +156,14 @@ async def prove(router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filter
     if wide.status != JobStatus.DONE:
         return [str(wide.meta.get("site_search"))]
     problems = []
-    if f.has_ranges and not narrow.meta["total"] < wide.meta["total"]:
+    if f.has_ranges and wide.meta["total"] is None:
+        await asyncio.sleep(PAGE_PAUSE_S)  # no count to compare: a one-year search has to hold that year only
+        year = f.year_min or f.year_max
+        single = Filters(words=f.words, text=f.text, year_min=year, year_max=year)
+        res, _ = await replay(router, recipe, req.model_copy(update={"max_pages": 1}), single)
+        if res.status != JobStatus.DONE:
+            problems.append(str(res.meta.get("site_search")))
+    elif f.has_ranges and not narrow.meta["total"] < wide.meta["total"]:
         problems.append(f"the range does not change the site's count ({wide.meta['total']})")
     if len(narrow.meta["pages"]) < 2:
         problems.append("only one page: paging is not proven")

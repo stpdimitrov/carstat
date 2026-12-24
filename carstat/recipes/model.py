@@ -89,7 +89,8 @@ class SiteRecipe(_Strict):
     source: Source
     # Data sources: dotted paths, "*" steps into any key or index. html: CSS selectors.
     items: str  # the entries
-    total: str  # the site's own result count
+    total: str | None = None  # the site's own result count; None: it shows none, so pages are read until they end
+    total_source: Source | None = None  # when the count is kept elsewhere than the entries
     # field -> path, "a|b" (first with a value) or a template such as "/ad/{id}"
     # html: "css@attribute", "css", "@attribute"
     fields: dict[str, str]
@@ -219,7 +220,25 @@ def page_on(recipe: SiteRecipe, landed: str, page: int) -> str:
     return parts._replace(query=urlencode(q), fragment="").geturl()
 
 
+def unpack(data: Any, depth: int = 0) -> Any:
+    """Data with the JSON texts inside it read too (a page's state often holds whole answers as text)."""
+    if isinstance(data, str) and len(data) > 40 and data[0] in "{[" and data[-1] in "}]":
+        try:
+            return unpack(json.loads(data), depth + 1) if depth < 20 else data
+        except ValueError:
+            return data
+    if isinstance(data, dict):
+        return {k: unpack(v, depth + 1) for k, v in data.items()} if depth < 20 else data
+    if isinstance(data, list):
+        return [unpack(v, depth + 1) for v in data] if depth < 20 else data
+    return data
+
+
 def page_data(source: Source, body: bytes) -> Any:
+    return unpack(_page_data(source, body))
+
+
+def _page_data(source: Source, body: bytes) -> Any:
     text = body.decode("utf-8", "replace")
     try:
         if source.kind == "json":
@@ -291,7 +310,7 @@ def _read_html(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], A
     except Exception as e:
         raise RecipeError(f"'{recipe.items}' is not a CSS selector lxml can use") from e
     rows = [{k: v for k, spec in recipe.fields.items() if (v := _css(card, spec)) is not None} for card in cards]
-    return rows, _css(doc, recipe.total)
+    return rows, _css(doc, recipe.total) if recipe.total else None
 
 
 def dig(data: Any, path: str) -> Any:
@@ -319,20 +338,34 @@ def _value(row: Any, spec: str) -> Any:
     return next((v for p in spec.split("|") if (v := dig(row, p)) not in (None, "")), None)
 
 
-def read_page(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], int]:
-    """(entries, the site's own total). RecipeError when the page's data isn't where the recipe says."""
+def _total(recipe: SiteRecipe, body: bytes) -> Any:
+    source = recipe.total_source
+    if source is None or not recipe.total:
+        return None
+    if source.kind != "html":
+        return dig(page_data(source, body), recipe.total)
+    try:
+        return _css(lxml_html.fromstring(body.decode("utf-8", "replace")), recipe.total)
+    except (ValueError, etree.ParserError):
+        return None
+
+
+def read_page(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], int | None]:
+    """(entries, the site's own total or None if the recipe has none).
+
+    RecipeError when the page's data isn't where the recipe says."""
     if recipe.source.kind == "html":
         out, shown = _read_html(recipe, body)
     else:
         data = page_data(recipe.source, body)
         if data is None:
             raise RecipeError(f"the page has no data in {recipe.source.kind} '{recipe.source.name}'")
-        rows, shown = dig(data, recipe.items), dig(data, recipe.total)
+        rows, shown = dig(data, recipe.items), dig(data, recipe.total) if recipe.total else None
         if not isinstance(rows, list):
             raise RecipeError(f"the page no longer holds its entries at '{recipe.items}'")
         out = [{k: v for k, spec in recipe.fields.items() if (v := _value(row, spec)) is not None} for row in rows]
-    total = number(shown)
-    if total is None:
+    total = number(_total(recipe, body) if recipe.total_source else shown)
+    if total is None and recipe.total:
         raise RecipeError(f"the page no longer shows its total at '{recipe.total}'")
     for item in out:
         if "url" in item:

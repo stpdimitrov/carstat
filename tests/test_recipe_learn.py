@@ -169,6 +169,37 @@ async def test_a_site_that_moves_a_search_to_its_own_address_is_paged_there(tmp_
     assert got.recipe.paging.landed
 
 
+async def test_a_site_without_a_count_is_read_until_its_pages_end(tmp_path):
+    recipe = {k: v for k, v in GOOD.items() if k != "total"}
+    got, _model, _shop, router = await setup(tmp_path, {"action": "submit", "recipe": recipe})
+    assert got.recipe is not None, got.steps
+    q = "Skoda Octavia from 2012 to 2014"
+    res, _ = await replay(router, got.recipe, FetchRequest(site="cars.example", query=q), parse(q))
+    assert len(res.data["items"]) == 60 and res.meta["pages_complete"] and res.meta["total"] is None
+    for wrong, says in (({"param": "page", "size": 20}, "pages repeat"),):
+        _got, model, *_ = await setup(
+            tmp_path, {"action": "submit", "recipe": {**recipe, "paging": wrong}}, {"action": "give_up"}
+        )
+        assert says in model.told[1]
+    ignored = {**recipe, "ranges": {"year_min": "a", "year_max": "b"}}
+    _got, model, *_ = await setup(tmp_path, {"action": "submit", "recipe": ignored}, {"action": "give_up"})
+    assert "year is" in model.told[1]
+
+
+def test_a_count_may_sit_in_a_text_of_json_or_in_a_heading():
+    state = json.dumps({"search": {"totalCount": 731, "padding": "x" * 40}})
+    page = f"""<h1>1 204 cars</h1><script id="s">{json.dumps({"q": {"1": {"data": state}}})}</script>
+    <script id="l">{json.dumps({"e": [{"t": "Ford Focus", "u": "/1", "y": 2018}]})}</script>"""
+    base = {**GOOD, "domain": "cars.example", "version": 1, "source": {"kind": "script", "name": "l"}, "items": "e"}
+    base["fields"] = {"title": "t", "url": "u", "year": "y"}
+    for total, source, n in (
+        ("q.1.data.search.totalCount", {"kind": "script", "name": "s"}, 731),
+        ("h1", {"kind": "html"}, 1204),
+    ):
+        recipe = SiteRecipe.model_validate({**base, "total": total, "total_source": source})
+        assert read_page(recipe, page.encode())[1] == n
+
+
 def test_links_are_clean_addresses():
     source = {"kind": "json"}
     fields = {"title": "t", "url": "text https://cars.example/{id}/{t}", "year": "y"}

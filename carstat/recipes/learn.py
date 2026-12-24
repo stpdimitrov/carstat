@@ -236,7 +236,8 @@ class Learner:
         got, _ = await run.replay(router, recipe, one, cut)
         if got.status != JobStatus.DONE:
             return f"price up to {cut.price_max}: {got.meta.get('site_search')}"
-        if not got.meta["total"] < res.meta["total"]:
+        # without a count the entries' own prices are the proof: replay has just checked each one
+        if res.meta["total"] is not None and not got.meta["total"] < res.meta["total"]:
             return f"the price range does not change the site's count ({res.meta['total']})"
         return None
 
@@ -267,7 +268,7 @@ class Learner:
         read = ""
         if recipe and res.raw:
             try:
-                items, total = read_page(recipe, res.raw)
+                items, total = read_page(recipe, res.raw)  # total None: the recipe names none
                 sample = json.dumps(items[:2], ensure_ascii=False)[:900]
                 read = f"\nWith your recipe that page reads as {len(items)} entries, total {total}: {sample}"
             except RecipeError as e:

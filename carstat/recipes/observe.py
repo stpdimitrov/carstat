@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 from lxml import etree
 from lxml import html as lxml_html
 
-from carstat.recipes.model import Source, ld_blocks, norm, number, spellings
+from carstat.recipes.model import Source, ld_blocks, norm, number, spellings, unpack
 
 MIN_ROWS = 5
 _COUNT_KEY = re.compile(r"total|count|hits|results|found|num|size", re.I)
@@ -32,6 +32,11 @@ _ASSIGN = re.compile(
 
 def sources(body: bytes) -> Iterator[tuple[Source, Any]]:
     """Every block of data the page carries, with the Source that finds it again."""
+    for source, data in _sources(body):
+        yield source, unpack(data)
+
+
+def _sources(body: bytes) -> Iterator[tuple[Source, Any]]:
     text = body.decode("utf-8", "replace")
     if text.lstrip()[:1] in "{[":
         with contextlib.suppress(ValueError):
