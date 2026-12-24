@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -73,10 +74,12 @@ class MessagesAI:
             await asyncio.sleep(wait)
             for model in list(models):
                 body = {"model": model, "max_tokens": 8000, "system": system, "messages": list(messages)}
+                t = time.monotonic()
                 try:
                     r = await self.client.post(self.url, json=body)
                 except httpx.HTTPError as e:
                     why[model] = type(e).__name__
+                    log.warning("model %s: %s after %.0f s", model, why[model], time.monotonic() - t)
                     continue
                 if r.status_code in (401, 402, 403):
                     raise AIError(f"the model server refused the key or the account ({r.status_code})")
@@ -92,6 +95,7 @@ class MessagesAI:
                     self.usage.output_tokens += int(used.get("output_tokens") or 0)
                     self.usage.models.add(str(data.get("model") or model))
                     self.models = [model, *(m for m in self.models if m != model)]  # stay with what works
+                    log.info("model %s answered in %.0f s", model, time.monotonic() - t)
                     return text
                 why[model] = f"HTTP {r.status_code} {_reason(data)}".strip() if r.status_code != 200 else "empty answer"
                 log.warning("model %s: %s", model, why[model])

@@ -23,6 +23,7 @@ from carstat.config import Settings
 from carstat.core.models import FetchRequest, JobStatus, Route
 from carstat.core.router import Router
 from carstat.discovery.query import parse
+from carstat.ops.logs import setup_logging
 from carstat.recipes import load, replay
 from carstat.recipes.ai import MessagesAI
 from carstat.recipes.learn import learn
@@ -34,6 +35,7 @@ FRESH = ["Ford Focus from 2016 to 2019", "Audi A4 from 2017 to 2020", "Toyota Co
 
 
 async def one(router: Router, settings: Settings, site: str) -> bool:
+    print(f"{site}: started", flush=True)
     ai, t = MessagesAI(settings), time.monotonic()
     try:
         got = await learn(router, ai, site, SETUP, settings.home)
@@ -71,6 +73,7 @@ async def main() -> int:
     ap.add_argument("sites", nargs="*", default=SITES)
     ap.add_argument("--home", type=Path, help="keep recipes here (default: a new temporary folder)")
     a = ap.parse_args()
+    setup_logging("INFO", json_logs=False)  # every step and model answer as it happens: a cut-off run still tells
     home = a.home or Path(tempfile.mkdtemp(prefix="carstat-learned-"))
     settings = Settings(home=home, apianything_enabled=False)
     gate = asyncio.Semaphore(1)  # free models allow few calls: finish one site before the next
