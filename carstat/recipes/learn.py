@@ -28,7 +28,7 @@ from carstat.recipes import run
 from carstat.recipes.ai import AI, AIError, Message
 from carstat.recipes.model import LINK, RecipeError, SiteRecipe, UnknownModel, load, norm, read_page, resolve, save
 from carstat.recipes.names import complete
-from carstat.recipes.observe import describe, grep, script_addresses
+from carstat.recipes.observe import card_of, describe, grep, script_addresses
 
 log = logging.getLogger(__name__)
 MAX_STEPS = 16
@@ -327,7 +327,27 @@ class Learner:
                 f". The address, the paging and the entries work. Change only fields.{field.group(2)}, which finds "
                 "nothing, and send the rest again as it is"
             )
+            if card := self._card(recipe):
+                self.failed[said] += (
+                    f". Don't guess: if the data has no {field.group(2)} but the page shows it, read the entries from "
+                    'the page: source {"kind": "html"}, items and all fields as CSS, and total with "total_source" '
+                    f"where it was. This is the entry on the page:\n{card}"
+                )
         return None, self.failed[said] + self._evidence(recipe)
+
+    def _card(self, recipe: SiteRecipe | None) -> str:
+        """An entry of the failed test as the page shows it, for a recipe that reads the page's data."""
+        if recipe is None or recipe.source.kind in ("html", "json"):
+            return ""
+        for _url, res in reversed(self.net.tested):
+            try:
+                items = read_page(recipe, res.raw)[0] if res.raw else []
+            except RecipeError:
+                continue
+            for item in items[:3]:
+                if item.get("url") and res.raw and (card := card_of(res.raw, str(item["url"]))):
+                    return card[:3000]
+        return ""
 
     def _evidence(self, recipe: SiteRecipe | None) -> str:
         """What the failed test saw: its last page that lists entries, read with the recipe and without it."""

@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Iterator
 from itertools import combinations
 from typing import Any
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -291,6 +291,33 @@ def _cards(doc: Any, words: list[str]) -> list[str]:
         return []
     lines = list(_outline(best[2]))[:45]
     return [f"HTML entries '{best[1]}' ({best[3]}), one of them:", *lines]
+
+
+def card_of(body: bytes, link: str) -> str:
+    """The piece of the page that shows one entry, found by the entry's link: a page's data may leave out what its
+    readers see. "" when the page has no such link."""
+    try:
+        doc = lxml_html.fromstring(body.decode("utf-8", "replace"))
+    except (ValueError, etree.ParserError):
+        return ""
+    for junk in doc.xpath("//script|//style|//noscript"):
+        junk.drop_tree()
+    path = unquote(urlsplit(link).path).rstrip("/")
+
+    def to(a: Any) -> str:
+        return unquote(urlsplit(a.get("href")).path).rstrip("/")
+
+    own = next((a for a in doc.xpath("//a[@href]") if path and to(a) == path), None)
+    if own is None:
+        return ""
+    # as far up as it is still about this entry: the next step holds the same kind of link to another one
+    kind, card = path.rpartition("/")[0], own
+    while (up := card.getparent()) is not None and up.tag not in ("body", "html"):
+        if any(to(a) != path and to(a).rpartition("/")[0] == kind for a in up.xpath(".//a[@href]")):
+            break
+        card = up
+    same = [e for e in doc.iter(card.tag) if _selector(e) == _selector(card)]
+    return "\n".join([f"HTML '{_selector(card)}' ({len(same)} on the page):", *list(_outline(card))[:45]])
 
 
 def _html_counts(doc: Any) -> list[str]:

@@ -47,8 +47,10 @@ def _rows(source: Source, body: bytes, path: str) -> list[Any]:
 
 
 def _pair(row: Any, label: str, ident: str, html: bool) -> tuple[str, str] | None:
+    """(name, id). A page writes a count behind the name; in data, brackets are part of it ("911 (992)")."""
     said, value = (_css(row, label), _css(row, ident)) if html else (dig(row, label), dig(row, ident))
-    text = _COUNT.sub("", str(said or "")).strip()
+    text = str(said or "").strip()
+    text = _COUNT.sub("", text) if html else text
     if not norm(text) or value in (None, "") or isinstance(value, dict | list):
         return None
     return text, str(value)

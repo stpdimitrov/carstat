@@ -686,3 +686,32 @@ def test_models_inside_a_group_are_searched_with_it():
         assert says == {"make": "BMW", **expect}
     with pytest.raises(UnknownModel):  # in two groups: one of them would miss entries
         resolve(recipe, parse("BMW Twin"))
+
+
+def test_a_number_in_brackets_is_part_of_a_name_in_data():
+    raw = {**GOOD, "domain": "cars.example", "version": 1, "slug": None}
+    raw["names_from"] = {"url": "https://cars.example", "source": {"kind": "json"}, "items": "x"}
+    rows = [{"label": n, "id": norm(n)} for n in ("911 (964)", "911 (992)", "W123 (1976-1986)", "Fabia (120)")]
+    assert list(_models(SiteRecipe.model_validate(raw), rows)) == ["911 (964)", "911 (992)", "W123", "Fabia"]
+
+
+class HalfData(Shop):
+    """The page's data has everything but the year, which only the page itself shows."""
+
+    def cards(self, name, q):
+        page = super().cards(name, q)
+        rows = re.findall(r'href="([^"]+)"><h3>([^<]+).*?price">([\d,]+)', page)
+        total = int(re.search(r'count">([\d,]+)', page).group(1).replace(",", ""))
+        data = {"n": total, "cars": [{"t": t, "u": u, "p": int(p.replace(",", ""))} for u, t, p in rows]}
+        return f'{page}<script id="d" type="application/json">{json.dumps(data)}</script>'
+
+
+async def test_a_field_missing_from_the_data_is_read_from_the_page(tmp_path):
+    data = {"source": {"kind": "script", "name": "d"}, "items": "cars", "total": "n"}
+    fields = {"title": "t", "url": "u", "price": "p", "year": "modelYear|year"}
+    fixed = submit(total="n", total_source={"kind": "script", "name": "d"})
+    got, model, *_ = await setup(tmp_path, submit(**data, fields=fields), fixed, shop=HalfData())
+    told = model.told[1]
+    assert "Change only fields.year" in told and "HTML 'article.card.big' (20 on the page)" in told
+    assert re.search(r"span\.y: 20\d\d", told)
+    assert got.recipe is not None, got.steps
