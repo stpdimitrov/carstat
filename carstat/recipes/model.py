@@ -89,7 +89,8 @@ class SiteRecipe(_Strict):
     ranges: dict[str, str] = Field(default_factory=dict)  # year_min -> the site's parameter
     paging: Paging
     source: Source
-    # Data sources: dotted paths, "*" steps into any key or index. html: CSS selectors.
+    # Data sources: dotted paths, "*" steps into any key or index, "[key=year]" finds a
+    # list's element by one of its values. html: CSS selectors.
     items: str  # the entries
     total: str | None = None  # the site's own result count; None: it shows none, so pages are read until they end
     total_source: Source | None = None  # when the count is kept elsewhere than the entries
@@ -313,16 +314,19 @@ def _read_html(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], A
     except Exception as e:
         raise RecipeError(f"'{recipe.items}' is not a CSS selector lxml can use") from e
     rows = [{k: v for k, spec in recipe.fields.items() if (v := _css(card, spec)) is not None} for card in cards]
-    return rows, _css(doc, recipe.total) if recipe.total else None
+    return rows, _css(doc, recipe.total) if recipe.total and not recipe.total_source else None
 
 
 def dig(data: Any, path: str) -> Any:
-    """Follow a dotted path; "*" tries every child and returns the first that leads somewhere."""
+    """Follow a dotted path; "*" tries every child and returns the first that leads somewhere, "[key=year]" is the
+    list's element whose `key` is "year"."""
     head, _, rest = path.partition(".")
     if head == "*":
         children = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
         return next((v for c in children if (v := dig(c, rest) if rest else c) is not None), None)
-    if isinstance(data, list) and head.isdigit() and int(head) < len(data):
+    if isinstance(data, list) and (m := re.fullmatch(r"\[([\w-]+)=([^\]]+)\]", head)):
+        data = next((x for x in data if isinstance(x, dict) and str(x.get(m.group(1))) == m.group(2)), None)
+    elif isinstance(data, list) and head.isdigit() and int(head) < len(data):
         data = data[int(head)]
     elif isinstance(data, dict):
         data = data.get(head)

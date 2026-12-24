@@ -286,6 +286,11 @@ class Learner:
         if recipe and not problems:
             return recipe, "passed"
         self.failed[said] = "The test failed: " + "; ".join(problems)
+        if field := re.search(r"(\d+) misfits: (\w+) is None$", problems[-1]):
+            self.failed[said] += (
+                f". The address, the paging and the entries work. Change only fields.{field.group(2)}, which finds "
+                "nothing, and send the rest again as it is"
+            )
         return None, self.failed[said] + self._evidence(recipe)
 
     def _evidence(self, recipe: SiteRecipe | None) -> str:

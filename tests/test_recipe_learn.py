@@ -419,3 +419,31 @@ async def test_a_link_that_opens_the_general_list_is_replaced_by_the_pages_own(t
     got, _model, *_ = await setup(tmp_path, {"action": "submit", "recipe": recipe}, shop=Data(), queries=QUERIES[:1])
     assert got.recipe is not None, got.steps
     assert got.recipe.fields["url"] == "link:id"
+
+
+def test_a_property_is_found_by_its_name_in_a_list():
+    def car(i, *params):
+        return {"node": {"title": f"VW Golf {i}", "url": f"/{i}", "parameters": list(params)}}
+
+    year, fuel = {"key": "first_year", "displayValue": "2018"}, {"key": "fuel", "displayValue": "Diesel"}
+    rows = [car(i, *((year, fuel) if i % 2 else (fuel, year))) for i in range(6)]
+    page = f'<script id="d">{json.dumps({"e": rows, "n": 6})}</script>'.encode()
+    path = "node.parameters.[key=first_year].displayValue"
+    assert f"{path} = 2018" in describe(page, "https://cars.example/", ["vw", "golf"])
+    fields = {"title": "node.title", "url": "node.url", "year": path}
+    change = {"source": {"kind": "script", "name": "d"}, "items": "e", "total": "n", "fields": fields}
+    recipe = SiteRecipe.model_validate({**GOOD, "domain": "cars.example", "version": 1, **change})
+    assert {i["year"] for i in read_page(recipe, page)[0]} == {2018}
+
+
+def test_the_count_may_be_in_data_when_the_entries_are_html():
+    page = b'<article class="card"><a href="/1"><h3>A</h3></a></article><script id="d">{"n": 117}</script>'
+    count = {"total": "n", "total_source": {"kind": "script", "name": "d"}}
+    recipe = SiteRecipe.model_validate({**GOOD, "domain": "cars.example", "version": 1, **count})
+    assert read_page(recipe, page)[1] == 117
+
+
+async def test_a_nearly_right_recipe_is_told_what_to_keep(tmp_path):
+    bad = submit(fields={**GOOD["fields"], "year": ".nothing"})
+    _got, model, *_ = await setup(tmp_path, bad, {"action": "give_up"}, queries=QUERIES[:1])
+    assert "Change only fields.year" in model.told[1]

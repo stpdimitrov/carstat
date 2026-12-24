@@ -85,11 +85,25 @@ def flat(row: Any, path: str = "", depth: int = 0) -> Iterator[tuple[str, Any]]:
         for k, v in row.items():
             if not _NOISE.search(str(k)):
                 yield from flat(v, f"{path}.{k}" if path else str(k), depth + 1)
+    elif isinstance(row, list) and depth < 5 and (key := _named_by(row)):
+        for v in row[:40]:  # [{"key": "year", "value": ..}, ..]: by name, since positions differ between entries
+            yield from flat(v, f"{path}.[{key}={v[key]}]", depth + 1)
     elif isinstance(row, list) and depth < 5:
         for i, v in enumerate(row[:4]):
             yield from flat(v, f"{path}.{i}", depth + 1)
     elif row not in (None, "", False) and not isinstance(row, dict | list):
         yield path, row
+
+
+def _named_by(rows: list[Any]) -> str | None:
+    """The field that names the elements of a list of properties."""
+    if len(rows) < 2 or not all(isinstance(r, dict) for r in rows):
+        return None
+    for key in ("key", "code", "name", "slug", "type"):
+        names = [r.get(key) for r in rows]
+        if all(isinstance(n, str) and re.fullmatch(r"[\w-]{1,60}", n) for n in names) and len(set(names)) == len(names):
+            return key
+    return None
 
 
 def _short(v: Any, n: int = 80) -> str:
@@ -157,7 +171,7 @@ def _source_text(source: Source, data: Any, words: list[str]) -> list[str]:
     for _score, path, rows in lists:
         best = max(rows[:10], key=lambda r: _mentions(json.dumps(r, ensure_ascii=False)[:4000], words))
         lines.append(f"  entries at '{path}' ({len(rows)}), one of them:")
-        lines += [f"    {k} = {_short(v)}" for k, v in list(flat(best))[:45]]
+        lines += [f"    {k} = {_short(v)}" for k, v in list(flat(best))[:70]]
     if lists:
         rows_n = len(lists[0][2])
         counts = [
