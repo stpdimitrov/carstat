@@ -270,6 +270,12 @@ def test_the_page_summary_shows_data_names_and_parameters():
     assert grep(["a.maxPrice(b)", "x"], "maxprice|(a+)+$") == ["a.maxPrice(b)"]  # plain words, not a pattern
 
 
+def test_sections_are_shown_when_links_name_only_one_of_the_words():
+    links = "".join(f'<a href="/sport/golf/{i}">Golf {i}</a>' for i in range(8)) + '<a href="/mobility">Cars</a>'
+    text = describe(f"<html><body>{links}</body></html>".encode(), "https://cars.example/", ["volkswagen", "golf"])
+    assert "Cars -> https://cars.example/mobility" in text
+
+
 def client(answers, **kw):
     seen = []
 

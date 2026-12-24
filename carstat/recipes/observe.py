@@ -256,7 +256,7 @@ def _links(doc: Any, base: str, words: list[str]) -> list[str]:
     lines = ["LINKS naming the words:", *out[:14]] if out else []
     if paging:
         lines += ["NEXT PAGE links:", *(f"  {_short(u, 250)}" for u in paging[:3])]
-    if len(out) < 5:
+    if sum(n >= len(words) for n, _t in named.values()) < 5:  # links with one of the words may be about anything
         lines += ["SECTIONS:", *(f"  {t} -> {u}" for u, t in list(sections.items())[:40])]
     if params:
         lines.append("ADDRESS PARAMETERS used in links: " + ", ".join(k for k, _ in params.most_common(30)))
