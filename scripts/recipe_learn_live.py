@@ -58,11 +58,13 @@ async def one(router: Router, settings: Settings, site: str) -> bool:
         "model_calls": ai.usage.calls,
         "tokens": [ai.usage.input_tokens, ai.usage.output_tokens],
         "models": sorted(ai.usage.models),
+        "refused": got.refused,
         "steps": got.steps,
         "recipe": got.recipe.model_dump(exclude_defaults=True, exclude={"names"}) if got.recipe else None,
     }
     print(json.dumps(row, ensure_ascii=False), flush=True)
     ok = got.recipe is not None
+    answered = 0
     for n in (1, 2) if ok else ():
         for query, pages in FRESH:
             recipe = load(site, trial)
@@ -75,13 +77,15 @@ async def one(router: Router, settings: Settings, site: str) -> bool:
                 for x in ({0, len(items) // 2, len(items) - 1} if items and n == 1 else ())
             ]
             bad = [x for x in links if x]
+            refused = res.status == JobStatus.NEEDS_HUMAN and url is None  # the site's own list has no such model
             good = bool(items) and not bad
-            ok &= good
+            answered += good
+            ok &= good or refused
             row = {
                 "site": site,
                 "round": n,
                 "query": query,
-                "verdict": "pass" if good else "FAIL",
+                "verdict": "pass" if good else "refused" if refused else "FAIL",
                 "items": len(items),
                 "completeness": res.meta.get("completeness"),
                 "all_pages": res.meta.get("pages_complete"),
@@ -91,6 +95,7 @@ async def one(router: Router, settings: Settings, site: str) -> bool:
                 "sample": items[:1],
             }
             print(json.dumps(row, ensure_ascii=False), flush=True)
+    ok = ok and answered >= len(FRESH)  # at least half of the searches gave entries
     if ok and (recipe := load(site, trial)):
         print(f"{site}: saved {save(recipe, settings.home)}")
     print(f"{site}: {'PASS' if ok else 'FAIL'}", flush=True)

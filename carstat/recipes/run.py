@@ -105,6 +105,10 @@ async def replay(
         if page == 1:
             total = shown
             if total == 0:
+                if not recipe.names and not await _known(router, recipe, req, f):
+                    # the words went into the address as they are: nothing says the site calls it that
+                    says = "the site shows nothing at all for these words, it may use another name"
+                    return stop(JobStatus.NEEDS_HUMAN, f"{first_url}: {says}"), first_url
                 return stop(JobStatus.NO_DATA, f"{first_url}: the site has no results"), first_url
             if not items:
                 says = f"the site shows {total} results but page 1 has none" if total else "page 1 has no entries"
@@ -145,6 +149,15 @@ async def replay(
         ),
         first_url,
     )
+
+
+async def _known(router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filters) -> bool:
+    """No results in the range: does the site have any without it?"""
+    if not f.has_ranges:
+        return False
+    await asyncio.sleep(PAGE_PAUSE_S)
+    one = req.model_copy(update={"max_pages": 1})
+    return (await replay(router, recipe, one, Filters(words=f.words, text=f.text)))[0].status == JobStatus.DONE
 
 
 async def prove(router: Router, recipe: SiteRecipe, req: FetchRequest, f: Filters) -> list[str]:

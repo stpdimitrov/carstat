@@ -11,6 +11,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Iterator
+from itertools import combinations
 from typing import Any
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
@@ -131,23 +132,43 @@ def _entry_lists(data: Any, words: list[str]) -> list[tuple[float, str, list[Any
     return sorted(out, key=lambda x: -x[0])[:2]
 
 
+def _names_in(v: Any) -> tuple[str, str] | None:
+    """(label key, id key) of a list of names."""
+    if not (isinstance(v, list) and v and isinstance(v[0], dict)):
+        return None
+    label = next((k for k in _LABEL if isinstance(v[0].get(k), str) and len(v[0][k]) < 60), None)
+    ident = next((k for k in _ID if isinstance(v[0].get(k), str | int)), None)
+    return (label, ident) if label and ident else None
+
+
 def _name_lists(data: Any, words: list[str]) -> Iterator[str]:
-    """Lists of {id, label} that hold a word asked for: the site's own ids for names."""
-    found = 0
-    for path, v in walk_all(data):
-        if found >= 3 or not (isinstance(v, list) and len(v) >= 8 and isinstance(v[0], dict)):
+    """Lists of {id, label} that hold a word asked for: the site's own ids for names, and a make's own list."""
+    lists = [(p, v, keys) for p, v in walk_all(data) if (keys := _names_in(v))]
+    found: list[str] = []
+    ids: list[str] = []
+    for path, v, (label, ident) in lists:
+        hit = next((x for x in v if isinstance(x, dict) and _is_one(x.get(label), words)), None)
+        if len(v) < 8 or hit is None or len(found) >= 3:
             continue
-        label = next((k for k in _LABEL if isinstance(v[0].get(k), str) and len(v[0][k]) < 60), None)
-        if label is None or not any(k in v[0] for k in _ID):
-            continue
-        for x in v:
-            said = norm(x.get(label, "")) if isinstance(x, dict) else ""
-            if said and any(said in spellings(w) for w in words):
-                small = {k: (c if not isinstance(c, list) else _near(c, words)) for k, c in x.items()}
-                sample = _short(json.dumps(small, ensure_ascii=False), 500)
-                yield f"  names at '{path}' ({len(v)}), for example {sample}"
-                found += 1
-                break
+        small = {k: (c if not isinstance(c, list) else _near(c, words)) for k, c in hit.items()}
+        found.append(
+            f"  names at '{path}' ({len(v)}), for example {_short(json.dumps(small, ensure_ascii=False), 500)}"
+        )
+        ids.append(str(hit.get(ident)))
+    yield from found
+    for one in dict.fromkeys(ids):
+        for path, v, (label, _ident) in lists:
+            if f"={one}]" in path or f"={one}&" in path:
+                some = _short(
+                    json.dumps([x.get(label) for x in v[:40] if isinstance(x, dict)], ensure_ascii=False), 400
+                )
+                yield f"  names that belong to '{one}' at '{path}' ({len(v)}): {some}"
+                return
+
+
+def _is_one(label: Any, words: list[str]) -> bool:
+    said = norm(label or "")
+    return bool(said) and any(said in spellings(w) for w in words)
 
 
 def _near(children: list[Any], words: list[str]) -> list[Any]:
@@ -155,14 +176,47 @@ def _near(children: list[Any], words: list[str]) -> list[Any]:
     return (hits or children)[:3]
 
 
+def _steps(rows: list[Any]) -> list[str]:
+    """How to find each element again: by a value only it has, or by two together; "*" when nothing tells them apart."""
+    if len(rows) < 2 or len(rows) > 600 or not all(isinstance(r, dict) for r in rows):
+        return ["*"] * len(rows)
+    flats = [dict(_marks(r)) for r in rows]
+    seen = Counter(kv for f in flats for kv in f.items())
+    pairs = Counter(p for f in flats for p in combinations(f.items(), 2))
+    out = []
+    for f in flats:
+        one = next(((kv,) for kv in f.items() if seen[kv] == 1), None)
+        two = next((p for p in combinations(f.items(), 2) if pairs[p] == 1), None)
+        out.append("[" + "&".join(f"{k}={v}" for k, v in one or two or ()) + "]" if one or two else "*")
+    return out
+
+
+def _marks(row: dict[str, Any], path: str = "", depth: int = 0) -> Iterator[tuple[str, str]]:
+    """Short texts near the top of an element that can name it."""
+    for k, v in row.items():
+        at = f"{path}/{k}" if path else str(k)
+        if isinstance(v, str) and re.fullmatch(r"[\w.-]{1,60}", v) and not str(k).startswith("__") and k != "type":
+            yield at, v
+        elif isinstance(v, dict) and depth < 2:
+            yield from _marks(v, at, depth + 1)
+        elif isinstance(v, list) and len(v) <= 2 and v and isinstance(v[0], dict) and depth < 2 and k != "values":
+            yield from _marks(v[0], f"{at}/0", depth + 1)
+
+
 def walk_all(data: Any, path: str = "", depth: int = 0) -> Iterator[tuple[str, Any]]:
     """Like walk, into every list (name lists nest: makes -> models)."""
     if depth > 14:
         return
     yield path, data
-    for k, v in data.items() if isinstance(data, dict) else enumerate(data[:60]) if isinstance(data, list) else ():
+    if isinstance(data, dict):
+        steps = [(_step(str(k)), v) for k, v in data.items()]
+    elif isinstance(data, list) and any(isinstance(v, dict | list) for v in data[:1]):
+        steps = list(zip(_steps(data), data, strict=True))
+    else:
+        return
+    for step, v in steps:
         if isinstance(v, dict | list):
-            yield from walk_all(v, f"{path}.{_step(str(k))}" if path else _step(str(k)), depth + 1)
+            yield from walk_all(v, f"{path}.{step}" if path else step, depth + 1)
 
 
 def _source_text(source: Source, data: Any, words: list[str]) -> list[str]:

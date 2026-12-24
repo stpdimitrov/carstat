@@ -70,9 +70,13 @@ async def complete(
     names = dict(recipe.names)
     if not names:
         body = await _open(router, recipe, req, at.url)
+        data = page_data(at.source, body) if at.source.kind != "html" else None
         for row in _rows(at.source, body, at.items):
             if got := _pair(row, at.label, at.id, at.source.kind == "html"):
-                inside = dig(row, at.models) if at.models and not at.model_url and isinstance(row, dict) else None
+                inside = None
+                if at.models and not at.model_url and isinstance(row, dict):
+                    own = "{make}" not in at.models
+                    inside = dig(row, at.models) if own else dig(data, at.models.replace("{make}", got[1]))
                 kids = _models(recipe, inside) if isinstance(inside, list) else {}
                 names.setdefault(got[0], Name(slots={"make": got[1]}, expect={"make": got[0]}, children=kids))
         if not names:

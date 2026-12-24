@@ -15,7 +15,7 @@ from carstat.recipes import ai as ai_module
 from carstat.recipes import load, replay
 from carstat.recipes.ai import AIError, MessagesAI, make_ai
 from carstat.recipes.learn import learn
-from carstat.recipes.model import SiteRecipe, read_page, resolve
+from carstat.recipes.model import SiteRecipe, dig, norm, read_page, resolve
 from carstat.recipes.observe import describe, grep
 
 QUERIES = ["Skoda Octavia from 2018 to 2022", "VW Golf from 2018 to 2022", "Land Rover Defender from 2018 to 2022"]
@@ -447,3 +447,73 @@ async def test_a_nearly_right_recipe_is_told_what_to_keep(tmp_path):
     bad = submit(fields={**GOOD["fields"], "year": ".nothing"})
     _got, model, *_ = await setup(tmp_path, bad, {"action": "give_up"}, queries=QUERIES[:1])
     assert "Change only fields.year" in model.told[1]
+
+
+def test_a_makes_models_are_found_in_a_list_of_filters():
+    """The shape seen live: one flat list of filters, the model filter repeated for every make."""
+    makes = {"filterId": "make", "conditions": [], "values": [{"values": []}]}
+    names = ["Audi", "BMW", "Skoda", "Volkswagen", "Seat", "Fiat", "Ford", "Opel"]
+    makes["values"][0]["values"] = [{"id": n.lower(), "name": n, "counter": 5} for n in names]
+
+    def models(make, *known):
+        values = [{"id": norm(k).replace(" ", "-"), "name": k, "counter": 1} for k in known]
+        return {
+            "filterId": "model",
+            "conditions": [{"filterId": "make", "value": make}],
+            "values": [{"name": None, "values": values}],
+        }
+
+    states = [models(n.lower(), "One", "Two") for n in names if n not in ("BMW", "Volkswagen")]
+    states += [makes, models("bmw", "Série 3", "Série X"), models("volkswagen", "Golf", "Polo"), {"filterId": "year"}]
+    page = f'<script id="d">{json.dumps({"q": {"-12": {"states": states}}})}</script>'.encode()
+    text = describe(page, "https://cars.example/", ["bmw", "x5"])
+    makes_at = "q.*.states.[filterId=make].values.0.values"
+    assert "'name'" not in text and "names that belong to 'bmw'" in text and "Série X" in text
+    models_at = re.search(r"belong to 'bmw' at '([^']+)'", text)[1]
+    found_makes = re.search(r"names at '([^']+)'", text)[1]
+    data = {"q": {"-12": {"states": states}}}
+    assert dig(data, found_makes) == dig(data, makes_at)
+    assert [m["name"] for m in dig(data, models_at.replace("bmw", "volkswagen"))] == ["Golf", "Polo"]
+
+
+async def test_names_from_one_page_with_a_path_per_make(tmp_path):
+    rows = [{"f": "make", "v": [{"id": "skoda", "name": "Skoda"}, {"id": "volkswagen", "name": "Volkswagen"}]}]
+    rows += [{"f": "model", "of": "skoda", "v": [{"id": "octavia", "name": "Octavia"}]}]
+    rows += [{"f": "model", "of": "volkswagen", "v": [{"id": "golf", "name": "Golf"}]}]
+
+    class Listed(Shop):
+        async def run(self, req, profile):
+            if urlsplit(req.url).path == "/names":
+                raw = f'<html><script id="d">{json.dumps(rows)}</script></html>'.encode()
+                return AdapterResult(outcome=Outcome.OK, status_code=200, final_url=req.url, raw=raw)
+            return await super().run(req, profile)
+
+    names = {
+        "url": "https://cars.example/names",
+        "source": {"kind": "script", "name": "d"},
+        "items": "[f=make].v",
+        "label": "name",
+        "models": "[f=model&of={make}].v",
+    }
+    queries = [*QUERIES[:2], "Skoda Fabia from 2018 to 2022"]
+    got, *_ = await setup(tmp_path, submit(slug=None, names_from=names), shop=Listed(), queries=queries)
+    assert got.recipe is not None, got.steps
+    assert len(got.refused) == 1 and "fabia" in got.refused[0]  # the site's list has no Fabia: said, not guessed
+
+
+async def test_no_results_are_believed_only_for_a_name_the_site_knows(tmp_path):
+    class Empty(Shop):
+        async def run(self, req, profile):
+            if "/lada/" in req.url:
+                raw = b'<html><h1 class="count">0 for sale</h1></html>'
+                return AdapterResult(outcome=Outcome.OK, status_code=200, final_url=req.url, raw=raw)
+            return await super().run(req, profile)
+
+    recipe = SiteRecipe.model_validate({**GOOD, "domain": "cars.example", "version": 1})
+    router = Router([Empty()], MemoryProfileStore())
+    for query, status in (
+        ("Lada Niva from 2018 to 2022", JobStatus.NEEDS_HUMAN),
+        ("Skoda Octavia from 1990 to 1992", JobStatus.NO_DATA),
+    ):
+        res, _ = await replay(router, recipe, FetchRequest(site="cars.example", query=query), parse(query))
+        assert res.status == status, res.meta

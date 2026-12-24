@@ -35,6 +35,10 @@ class RecipeError(Exception):
     """The request can't be run with this recipe, or the page no longer fits it."""
 
 
+class UnknownModel(RecipeError):
+    """The site's own list has the make but not that model."""
+
+
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -75,7 +79,9 @@ class NamesFrom(_Strict):
     items: str  # the list of makes
     label: str = "label"  # html: "" is the element's own text
     id: str = "id"  # html: "@value"
-    models: str = ""  # the models: a path inside a make or, with model_url, on that page
+    # the models: a path inside a make; with {make} (the make's id) a path from the top of the same page; or, with
+    # model_url, a path on that page
+    models: str = ""
     model_url: str | None = None  # a page per make, with {make}, when models show only once a make is chosen
     model_label: str | None = None  # default: as for makes
     model_id: str | None = None
@@ -189,13 +195,14 @@ def resolve(recipe: SiteRecipe, f: Filters) -> list[Slots]:
         got = _take(words, names)
         if got is None:
             has = ", ".join(list(names)[:12]) + (" ..." if len(names) > 12 else "")
-            raise RecipeError(f"'{words}' is not a name the {recipe.domain} recipe knows (has: {has})")
+            kind = UnknownModel if slots else RecipeError
+            raise kind(f"'{words}' is not a name the {recipe.domain} recipe knows (has: {has})")
         name, words = got
         slots |= name.slots
         expect |= name.expect
         names = name.children
     if words:
-        raise RecipeError(f"the {recipe.domain} recipe can't search for '{words}'")
+        raise UnknownModel(f"the {recipe.domain} recipe can't search for '{words}'")
     return [(slots, expect)]
 
 
@@ -317,15 +324,20 @@ def _read_html(recipe: SiteRecipe, body: bytes) -> tuple[list[dict[str, Any]], A
     return rows, _css(doc, recipe.total) if recipe.total and not recipe.total_source else None
 
 
+_STEP = re.compile(r"\[[^\]]*\]|[^.]+")
+
+
 def dig(data: Any, path: str) -> Any:
     """Follow a dotted path; "*" tries every child and returns the first that leads somewhere, "[key=year]" is the
-    list's element whose `key` is "year"."""
-    head, _, rest = path.partition(".")
+    list's element whose `key` is "year" ("[a=1&b/0/c=2]": and b.0.c is "2")."""
+    m = _STEP.match(path)
+    head, rest = (m.group(0), path[m.end() + 1 :]) if m else (path, "")
     if head == "*":
         children = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
         return next((v for c in children if (v := dig(c, rest) if rest else c) is not None), None)
-    if isinstance(data, list) and (m := re.fullmatch(r"\[([\w-]+)=([^\]]+)\]", head)):
-        data = next((x for x in data if isinstance(x, dict) and str(x.get(m.group(1))) == m.group(2)), None)
+    if isinstance(data, list) and head.startswith("["):
+        wanted = [t.partition("=") for t in head[1:-1].split("&")]
+        data = next((x for x in data if all(str(dig(x, k.replace("/", "."))) == v for k, _, v in wanted)), None)
     elif isinstance(data, list) and head.isdigit() and int(head) < len(data):
         data = data[int(head)]
     elif isinstance(data, dict):

@@ -26,7 +26,7 @@ from carstat.core.router import Router
 from carstat.discovery.query import Filters, parse
 from carstat.recipes import run
 from carstat.recipes.ai import AI, AIError, Message
-from carstat.recipes.model import LINK, RecipeError, SiteRecipe, load, norm, read_page, save
+from carstat.recipes.model import LINK, RecipeError, SiteRecipe, UnknownModel, load, norm, read_page, resolve, save
 from carstat.recipes.names import complete
 from carstat.recipes.observe import describe, grep, script_addresses
 
@@ -78,6 +78,7 @@ class Learned:
     path: Path | None = None
     steps: list[str] = field(default_factory=list)
     why: str = ""  # why there is no recipe
+    refused: list[str] = field(default_factory=list)  # test searches the site has no name for
 
 
 async def link_problem(router: Router, item: dict[str, Any]) -> str | None:
@@ -142,7 +143,9 @@ class Learner:
     ) -> None:
         self.site = site.lower().removeprefix("www.")
         self.net, self.ai, self.queries, self.max_steps = _Session(router, self.site), ai, list(queries), max_steps
-        self.words = parse(self.queries[0]).words
+        self.parsed = [(q, parse(q)) for q in self.queries]
+        self.words = self.parsed[0][1].words
+        self.refused: list[str] = []  # searches the site has no name for
         self.fetch_script = scripts
         self.failed: dict[str, str] = {}  # recipe as submitted -> what was wrong
         self.scripts: dict[str, str] = {}  # address -> code ("" until fetched)
@@ -211,7 +214,7 @@ class Learner:
     async def test(self, recipe: SiteRecipe) -> tuple[SiteRecipe, list[str]]:
         """(the recipe with the site's names filled in, what is wrong with it)"""
         router: Any = self.net
-        first, *others = [(q, parse(q)) for q in self.queries]
+        first, *others = self.parsed
         req = self._req()
         recipe = await complete(router, recipe, req, first[1])
         problems = await run.prove(router, recipe, req, first[1])
@@ -232,11 +235,25 @@ class Learner:
             return recipe, [f"'{first[0]}': {p}" for p in problems]
         if "price_max" in recipe.ranges and (why := await self._price(recipe, first[1])):
             return recipe, [why]
+        passed = 1
+        self.refused = []
         for query, f in others:
             recipe = await complete(router, recipe, req, f)
+            try:
+                resolve(recipe, f)
+            except UnknownModel as e:  # the site's own list says it has no such model: a clear answer, not a failure
+                self.refused.append(f"'{query}': {e}")
+                continue
             res, _url = await run.replay(router, recipe, req.model_copy(update={"max_pages": 2}), f)
             if res.status != JobStatus.DONE:
-                return recipe, [f"'{query}': {res.meta.get('site_search')}"]
+                works = ", ".join(q for q, _ in self.parsed[: self.queries.index(query)] if q not in str(self.refused))
+                return recipe, [
+                    f"'{query}': {res.meta.get('site_search')}. The same recipe works for {works}, so keep it and "
+                    "find how the site itself names this one: if a page has lists of names, use names_from"
+                ]
+            passed += 1
+        if passed < min(2, len(self.queries)):
+            return recipe, ["the names found fit only the first search: " + "; ".join(self.refused)]
         return recipe, []
 
     async def _links(self, recipe: SiteRecipe, f: Filters) -> list[str]:
@@ -353,6 +370,7 @@ class Learner:
             if recipe is not None:
                 old = load(self.site, home)
                 recipe = out.recipe = recipe.model_copy(update={"version": old.version + 1 if old else 1})
+                out.refused = self.refused
                 out.path = save(recipe, home) if home else None
                 return out
             out.steps.append(f"  -> {' '.join(reply.split())[:300]}")
