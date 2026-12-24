@@ -37,12 +37,12 @@ SYSTEM = (Path(__file__).parent / "setup_prompt.md").read_text()
 
 
 class _Session:
-    """The router during a setup: one site, a page is fetched once, and the last page is kept for the report."""
+    """The router during a setup: one site, a page is fetched once, and a test's pages are kept for the report."""
 
     def __init__(self, router: Router, site: str) -> None:
         self.router, self.site = router, site
         self.seen: dict[tuple[str | None, Route | None], FetchResult] = {}
-        self.last: tuple[str, FetchResult] | None = None
+        self.tested: list[tuple[str, FetchResult]] = []  # pages of the current test
         self.moved = False  # an address asked for landed on another one
 
     def own(self, url: str) -> bool:
@@ -60,12 +60,12 @@ class _Session:
                 await asyncio.sleep(run.PAGE_PAUSE_S)
             res = await self.router.fetch(req)
             if res.status != JobStatus.DONE:
-                self.last = (req.url, res)
+                self.tested.append((req.url, res))
                 return res
             self.seen[key] = res
             final = str(res.meta.get("final_url") or req.url)
             self.moved |= landed_elsewhere(req.url, final)
-        self.last = (req.url, self.seen[key])
+        self.tested.append((req.url, self.seen[key]))
         return self.seen[key]
 
 
@@ -117,6 +117,7 @@ class Learner:
         self.net, self.ai, self.queries, self.max_steps = _Session(router, self.site), ai, list(queries), max_steps
         self.words = parse(self.queries[0]).words
         self.fetch_script = scripts
+        self.failed: dict[str, str] = {}  # recipe as submitted -> what was wrong
         self.scripts: dict[str, str] = {}  # address -> code ("" until fetched)
 
     def _req(self, url: str | None = None, **kw: Any) -> FetchRequest:
@@ -240,22 +241,29 @@ class Learner:
         return None
 
     async def submit(self, raw: Any) -> tuple[SiteRecipe | None, str]:
+        said = json.dumps(raw, sort_keys=True)
+        if said in self.failed:
+            return None, f"You already submitted exactly this recipe. Change what was wrong: {self.failed[said]}"
+        self.net.tested, self.net.moved = [], False
         try:
             recipe, problems = await self.test(self._recipe(raw))
         except ValidationError as e:
             lines = (f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:6])
-            return None, "The recipe is not valid. " + "; ".join(lines)
+            self.failed[said] = "The recipe is not valid. " + "; ".join(lines)
+            return None, self.failed[said]
         except RecipeError as e:
             recipe, problems = None, [str(e)]
         if recipe and not problems:
             return recipe, "passed"
-        return None, "The test failed: " + "; ".join(problems) + self._evidence(recipe)
+        self.failed[said] = "The test failed: " + "; ".join(problems)
+        return None, self.failed[said] + self._evidence(recipe)
 
     def _evidence(self, recipe: SiteRecipe | None) -> str:
-        """What the last page of the failed test looked like, read with the recipe and without it."""
-        if self.net.last is None:
+        """What the failed test saw: its last page that lists entries, read with the recipe and without it."""
+        if not self.net.tested:
             return ""
-        url, res = self.net.last
+        pages = [(u, r, self._page(u, r)) for u, r in reversed(self.net.tested)]
+        url, res, text = next((p for p in pages if "entries" in p[2]), pages[0])
         read = ""
         if recipe and res.raw:
             try:
@@ -264,7 +272,7 @@ class Learner:
                 read = f"\nWith your recipe that page reads as {len(items)} entries, total {total}: {sample}"
             except RecipeError as e:
                 read = f"\nWith your recipe: {e}"
-        return f"\nThe last page tested:{read}\n{self._page(url, res)[:9000]}"
+        return f"\nA page from the test, {url}:{read}\n{text[:9000]}"
 
     async def _do(self, step: dict[str, Any]) -> tuple[SiteRecipe | None, str]:
         try:

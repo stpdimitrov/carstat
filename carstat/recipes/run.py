@@ -28,7 +28,11 @@ async def replay(
     attempts: list[Attempt] = []
     meta: dict[str, Any] = {"recipe": f"{recipe.domain}@{recipe.version}", "route_key": f"recipe:{recipe.domain}"}
 
+    dropped: list[str] = []  # why the other ways to read the words were given up
+
     def stop(status: JobStatus, why: str) -> FetchResult:
+        if dropped:
+            why = "; ".join([*dropped, why])
         reasons = {"review": {"ok": False, "reasons": [why]}} if status == JobStatus.NEEDS_REVIEW else {}
         return FetchResult(
             status=status, domain=recipe.domain, attempts=attempts, meta={**meta, "site_search": why, **reasons}
@@ -40,6 +44,11 @@ async def replay(
         urls = [build_url(recipe, slots, f) for slots, _ in ways]
     except RecipeError as e:
         return stop(JobStatus.NEEDS_HUMAN, str(e)), None
+
+    def next_way(why: str) -> tuple[dict[str, str], dict[str, str], str]:
+        dropped.append(f"{urls.pop(0)}: {why}")
+        ways.pop(0)
+        return *ways[0], urls[0]
 
     slots, expect, first_url = *ways[0], urls[0]
     seen: dict[str, dict[str, Any]] = {}
@@ -67,20 +76,24 @@ async def replay(
             return res.model_copy(update={"attempts": attempts}), None
         another = page == 1 and len(ways) > 1
         if another and res.status in (JobStatus.NOT_FOUND, JobStatus.NO_DATA):
-            ways, urls = ways[1:], urls[1:]
-            slots, expect, first_url = *ways[0], urls[0]
+            slots, expect, first_url = next_way("no such page")
             continue
         if res.status != JobStatus.DONE or not res.raw:
             return stop(res.status, f"page {page} of {first_url} could not be fetched"), first_url
         try:
             items, shown = read_page(recipe, res.raw)
         except RecipeError as e:
-            return stop(JobStatus.NEEDS_REVIEW, f"page {page}: {e}"), first_url
+            if another:
+                slots, expect, first_url = next_way(str(e))
+                continue
+            return stop(JobStatus.NEEDS_REVIEW, f"{first_url} page {page}: {e}"), first_url
         whys = [misfit(item, f, expect, recipe.year_slack) for item in items]
         if another and (not items or sum(w is None for w in whys) < len(items) * MIN_FIT):
             # the words read another way ("land rover" + "defender"): the entries' own fields decide
-            ways, urls = ways[1:], urls[1:]
-            slots, expect, first_url = *ways[0], urls[0]
+            wrong = [w for w in whys if w]
+            slots, expect, first_url = next_way(
+                f"{len(wrong)} of {len(items)} entries don't fit, the first: {wrong[0]}" if items else "no entries"
+            )
             continue
         last = res
         if page == 1 and recipe.paging.landed:

@@ -17,6 +17,7 @@ from carstat.config import Settings
 log = logging.getLogger(__name__)
 Message = dict[str, str]
 WAITS_S = (0.0, 20.0, 60.0)  # before each round over the models
+ANSWER_S = 240  # longest wait for one whole answer
 
 
 class AIError(RuntimeError):
@@ -76,8 +77,9 @@ class MessagesAI:
                 body = {"model": model, "max_tokens": 8000, "system": system, "messages": list(messages)}
                 t = time.monotonic()
                 try:
-                    r = await self.client.post(self.url, json=body)
-                except httpx.HTTPError as e:
+                    async with asyncio.timeout(ANSWER_S):  # httpx only limits each pause
+                        r = await self.client.post(self.url, json=body)
+                except (httpx.HTTPError, TimeoutError) as e:
                     why[model] = type(e).__name__
                     log.warning("model %s: %s after %.0f s", model, why[model], time.monotonic() - t)
                     continue

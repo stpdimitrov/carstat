@@ -188,6 +188,15 @@ async def test_nothing_is_saved_when_no_recipe_passes(tmp_path):
     assert load("cars.example", tmp_path) is None
 
 
+async def test_every_address_tried_is_explained_and_a_repeat_costs_the_site_nothing(tmp_path):
+    bad = submit(fields={**GOOD["fields"], "year": ".km"})
+    stop = {"action": "give_up", "why": "-"}
+    _got, model, shop, _router = await setup(tmp_path, bad, bad, stop, queries=["Volkswagen Golf from 2018 to 2022"])
+    assert "volkswagen/golf?from=2018&to=2022: 20 of 20 entries don't fit, the first: year is None" in model.told[1]
+    assert "vw/golf" in model.told[1] and "With your recipe that page reads as 20 entries" in model.told[1]
+    assert "already submitted" in model.told[2] and len(shop.log) == len(set(shop.log))
+
+
 async def test_the_model_cannot_leave_the_site(tmp_path):
     _got, model, shop, _router = await setup(
         tmp_path,
