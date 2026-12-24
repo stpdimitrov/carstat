@@ -310,6 +310,8 @@ def recipe_learn(site: str, queries: tuple[str, ...], steps: int) -> None:
             await ai.aclose()
         for line in got.steps:
             click.echo(line)
+        if got.recipe and not got.recipe.total:
+            click.echo("less certain: the site shows no total, so missing entries can't be noticed")
         click.echo(f"saved {got.path}" if got.recipe else f"no recipe: {got.why}")
         return got.recipe is not None
 

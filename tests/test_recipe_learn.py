@@ -176,6 +176,7 @@ async def test_a_site_without_a_count_is_read_until_its_pages_end(tmp_path):
     q = "Skoda Octavia from 2012 to 2014"
     res, _ = await replay(router, got.recipe, FetchRequest(site="cars.example", query=q), parse(q))
     assert len(res.data["items"]) == 60 and res.meta["pages_complete"] and res.meta["total"] is None
+    assert res.meta["completeness"] == "unconfirmed"
     for wrong, says in (({"param": "page", "size": 20}, "pages repeat"),):
         _got, model, *_ = await setup(
             tmp_path, {"action": "submit", "recipe": {**recipe, "paging": wrong}}, {"action": "give_up"}

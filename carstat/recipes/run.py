@@ -126,6 +126,8 @@ async def replay(
     assert last is not None
     expected = min(total, pages * per_page) if total is not None else len(seen)
     complete_ = pages * per_page >= total if total is not None else ended
+    # entries that are missing show only against the site's own count
+    meta["completeness"] = "checked" if total is not None else "unconfirmed"
     meta |= {"total": total, "pages": list(range(1, pages + 1)), "pages_complete": complete_}
     known = f"site total {total}" if total is not None else "the site shows no total"
     note = f"{first_url}: {len(seen)} of {expected} expected on {pages} page(s), {known}, {len(bad)} misfits"
