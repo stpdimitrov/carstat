@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     recipes: bool = False
     # The model that sets up a new site (carstat/recipes/learn.py); replaying a recipe never calls one.
     # Any server speaking Anthropic's Messages API; unset: Anthropic. OpenRouter: https://openrouter.ai/api
+    # "claude-code": the Claude Code command on this machine with the owner's own sign-in, for their own use;
+    # no key is read or stored, and it counts toward their plan's limits
+    llm_provider: Literal["api", "claude-code"] = "api"
+    claude_code_model: str = "sonnet"
     llm_base_url: str | None = None
     llm_api_key: str | None = None
     llm_model: str = "claude-haiku-5-5"

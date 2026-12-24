@@ -78,6 +78,17 @@ class Learned:
     why: str = ""  # why there is no recipe
 
 
+async def link_problem(router: Router, item: dict[str, Any]) -> str | None:
+    """Open an entry's link: None when it is that entry's own page."""
+    url, words = str(item["url"]), norm(item["title"]).split()
+    for route in (Route.HTTP, Route.BROWSER):
+        page = await router.fetch(FetchRequest(url=url, start_route=route, max_route=Route.BROWSER))
+        text = f" {norm(page.raw.decode('utf-8', 'replace'))} " if page.raw else ""
+        if page.status == JobStatus.DONE and sum(f" {w} " in text for w in words) >= len(words) * 0.6:
+            return None
+    return f"{url}, which does not open the page of '{item['title']}'"
+
+
 async def fetch_script(url: str) -> str:
     from scrapling.fetchers import AsyncFetcher
 
@@ -212,16 +223,11 @@ class Learner:
         items = res.data["items"] if isinstance(res.data, dict) else []
         if not items:
             return ["no entries to test the links with"]
-        url, title = str(items[0]["url"]), str(items[0]["title"])
+        url = str(items[0]["url"])
         if not self.net.own(url):
             return [f"fields.url gives {url}, which is not on {self.site}"]
-        for route in (Route.HTTP, Route.BROWSER):
-            page = await self.net.fetch(self._req(url, start_route=route))
-            text = f" {norm(page.raw.decode('utf-8', 'replace'))} " if page.raw else ""
-            words = norm(title).split()
-            if page.status == JobStatus.DONE and sum(f" {w} " in text for w in words) >= len(words) * 0.6:
-                return []
-        return [f"fields.url gives {url}, which does not open the page of '{title}'"]
+        why = await link_problem(router, items[0])
+        return [f"fields.url gives {why}"] if why else []
 
     async def _price(self, recipe: SiteRecipe, f: Filters) -> str | None:
         """A price range has to change the count too: take the middle price of what the search shows."""

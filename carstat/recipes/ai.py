@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import shutil
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -17,6 +21,7 @@ from carstat.config import Settings
 log = logging.getLogger(__name__)
 Message = dict[str, str]
 WAITS_S = (0.0, 20.0, 60.0)  # before each round over the models
+_NOT_PASSED = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE"}
 ANSWER_S = 240  # longest wait for one whole answer
 
 
@@ -48,6 +53,58 @@ class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
     models: set[str] = field(default_factory=set)
+
+
+class ClaudeCodeAI:
+    """The Claude Code command, signed in by the machine's owner. It gets text and gives text: no tools, no files."""
+
+    def __init__(self, s: Settings) -> None:
+        path = shutil.which("claude")
+        if path is None:
+            raise AIError("the `claude` command is not installed or not on PATH")
+        self.path, self.model, self.usage = path, s.claude_code_model, Usage()
+
+    async def ask(self, system: str, messages: Sequence[Message]) -> str:
+        said = [f"<{m['role']}>\n{m['content']}\n</{m['role']}>" for m in messages]
+        prompt = "\n\n".join([*said, "Give the assistant's next answer."])
+        # a key in the environment would be billed instead of the sign-in; CLAUDECODE stops a run inside a run
+        env = {k: v for k, v in os.environ.items() if k not in _NOT_PASSED}
+        args = ["-p", "--safe-mode", "--tools", "", "--no-session-persistence", "--output-format", "json"]
+        t = time.monotonic()
+        with tempfile.TemporaryDirectory() as empty:
+            proc = await asyncio.create_subprocess_exec(
+                self.path,
+                *(*args, "--model", self.model, "--system-prompt", system),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=empty,
+                env=env,
+            )
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(prompt.encode()), ANSWER_S)
+            except TimeoutError as e:
+                proc.kill()
+                await proc.wait()
+                raise AIError(f"Claude Code gave no answer in {ANSWER_S} s") from e
+        try:
+            data = json.loads(out)
+            text = str(data["result"])
+        except (ValueError, KeyError, TypeError) as e:
+            why = (err or out).decode("utf-8", "replace").strip()[:300]
+            raise AIError(f"Claude Code failed ({proc.returncode}): {why}") from e
+        if proc.returncode or data.get("is_error"):
+            raise AIError(f"Claude Code: {text[:300]}")  # not signed in, or the plan's limit is reached
+        used = data.get("usage") or {}
+        self.usage.calls += 1
+        self.usage.input_tokens += sum(int(v) for k, v in used.items() if k.endswith("input_tokens") and v)
+        self.usage.output_tokens += int(used.get("output_tokens") or 0)
+        self.usage.models |= set(data.get("modelUsage") or {self.model: None})
+        log.info("Claude Code answered in %.0f s", time.monotonic() - t)
+        return text
+
+    async def aclose(self) -> None:
+        return None
 
 
 class MessagesAI:
@@ -109,3 +166,7 @@ class MessagesAI:
 
     async def aclose(self) -> None:
         await self.client.aclose()
+
+
+def make_ai(s: Settings) -> ClaudeCodeAI | MessagesAI:
+    return ClaudeCodeAI(s) if s.llm_provider == "claude-code" else MessagesAI(s)

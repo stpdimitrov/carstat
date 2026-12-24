@@ -297,12 +297,12 @@ def recipe_learn(site: str, queries: tuple[str, ...], steps: int) -> None:
 
     The first query needs a year range that fills more than one page ("Skoda Octavia from 2018 to 2022").
     """
-    from carstat.recipes.ai import AIError, MessagesAI
+    from carstat.recipes.ai import AIError, make_ai
     from carstat.recipes.learn import learn
 
     async def go() -> bool:
         s = get_settings()
-        ai = MessagesAI(s)
+        ai = make_ai(s)
         try:
             async with build_app(use_db=False) as app:
                 got = await learn(app.router, ai, site, queries, s.home, max_steps=steps)

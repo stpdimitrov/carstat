@@ -12,7 +12,7 @@ from carstat.core.router import MemoryProfileStore, Router
 from carstat.discovery.query import parse
 from carstat.recipes import ai as ai_module
 from carstat.recipes import load, replay
-from carstat.recipes.ai import AIError, MessagesAI
+from carstat.recipes.ai import AIError, MessagesAI, make_ai
 from carstat.recipes.learn import learn
 from carstat.recipes.model import SiteRecipe, read_page, resolve
 from carstat.recipes.observe import describe, grep
@@ -353,3 +353,32 @@ async def test_the_client_stops_at_the_daily_limit():
     with pytest.raises(AIError, match="daily allowance"):
         await MessagesAI(s, httpx.MockTransport(handler)).ask("s", [])
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "code", "says"),
+    [
+        ({"result": "hello", "usage": {"input_tokens": 5, "output_tokens": 2}}, 0, None),
+        ({"result": "usage limit reached", "is_error": True}, 1, "usage limit reached"),
+        ("Not JSON", 1, "failed"),
+    ],
+)
+async def test_claude_code_answers_with_the_owners_sign_in(tmp_path, monkeypatch, answer, code, says):
+    text = answer if isinstance(answer, str) else json.dumps(answer)
+    fake = tmp_path / "claude"
+    log = tmp_path / "log"
+    fake.write_text(
+        f'#!/bin/sh\n(echo "key=$ANTHROPIC_API_KEY"; echo "$@"; cat) > {log}\necho \'{text}\'\nexit {code}\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "secret")
+    ai = make_ai(Settings(_env_file=None, llm_provider="claude-code"))
+    ask = ai.ask("rules", [{"role": "user", "content": "page text"}])
+    if says:
+        with pytest.raises(AIError, match=says):
+            await ask
+        return
+    assert await ask == "hello" and ai.usage.calls == 1
+    seen = log.read_text()
+    assert seen.startswith("key=\n") and "page text" in seen and "--safe-mode --tools  --no-session" in seen
