@@ -95,6 +95,7 @@ class Learned:
     why: str = ""  # why there is no recipe
     refused: list[str] = field(default_factory=list)  # test searches the site has no name for
     ai_failed: bool = False  # it ended because no model answered
+    blocked: bool = False  # the site blocked an address on the way
 
 
 async def link_problem(router: Router, item: dict[str, Any]) -> str | None:
@@ -380,6 +381,11 @@ class Learner:
         return None, "action is open, grep, submit or give_up"
 
     async def learn(self, home: Path | None = None) -> Learned:
+        out = await self._learn(home)
+        out.blocked = out.recipe is None and bool(self.net.refused)
+        return out
+
+    async def _learn(self, home: Path | None) -> Learned:
         out = Learned(site=self.site)
         tests = "\n".join(f"- {q}" for q in self.queries)
         start = await self.open(f"https://www.{self.site}/", None)

@@ -560,14 +560,21 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
 
         # a new site is set up first, unless a person already approved a way to search it
         s = get_settings()
-        if onboard.wanted(s, domain, f):
+        failed = onboard.last_failure(s.home, domain)
+        if failed is None and onboard.wanted(s, domain, f):
             if req.pool_max is not None and req.pool_max < Route.BROWSER:  # it takes a browser, and time
                 up = FetchResult(status=JobStatus.ESCALATE, domain=domain, attempts=attempts, next_route=Route.BROWSER)
                 return up, None
-            recipe, why = await onboard.ensure(router, s, domain, f)
-            if recipe:
-                return await replay(router, recipe, req, f, cap=s.max_pages_cap, home=s.home)
-            notes.append(f"{domain} is not set up ({why}), so searched the general way")
+            made = await onboard.ensure(router, s, domain, f)
+            if not isinstance(made, onboard.Failure):
+                return await replay(router, made, req, f, cap=s.max_pages_cap, home=s.home)
+            failed = made
+        if failed and failed.blocked:  # stop here: the general way may use the stealth route and its solver
+            why = f"{domain} blocks automated access, so it was not searched: {failed.why}"
+            meta = {"site_search": why, "bot_check": True}
+            return FetchResult(status=JobStatus.NEEDS_HUMAN, domain=domain, attempts=attempts, meta=meta), None
+        if failed:
+            notes.append(f"{domain} is not set up ({failed.why}), so searched the general way")
     template = profile.search_url if profile and not profile.search_url_unusable else None
     home: FetchResult | None = None
     route: dict[str, str] = {}  # route_key (which way the listing was found) and the browsed page, for the checks

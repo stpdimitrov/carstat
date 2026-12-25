@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from carstat.config import Settings
-from carstat.core.models import FetchRequest, JobStatus, Route
+from carstat.core.models import FetchRequest, JobStatus, Outcome, Route
 from carstat.core.router import Router
 from carstat.discovery.query import Filters, parse
 from carstat.recipes.ai import AI, AIError, make_ai
@@ -62,6 +62,7 @@ class Onboarded:
     recipe: SiteRecipe | None = None
     path: Path | None = None
     why: str = ""  # why the site isn't in service
+    blocked: bool = False  # the site blocks us: a search must not try another way in
     learned: Learned | None = None
     rows: list[Row] = field(default_factory=list)  # the proving searches
 
@@ -80,7 +81,7 @@ async def onboard(
     """Set the site up in <home>/trial, prove it there, then put it into <home>/recipes."""
     trial = home / "trial"
     got = await learn(router, ai, site, searches.setup, trial, max_steps=max_steps, **kw)
-    out = Onboarded(why=got.why, learned=got)
+    out = Onboarded(why=got.why, blocked=got.blocked, learned=got)
     if got.recipe is None:
         return out
     async for row in _prove(router, got.site, searches, trial):
@@ -88,6 +89,7 @@ async def onboard(
         tell(row)
         if row["verdict"] == "FAIL":
             problem = "; ".join(row["bad_links"]) or row["why"]
+            out.blocked = row["blocked"]
             out.why = f"set up, but the search '{row['query']}' failed: {problem}"
             return out
     if sum(r["verdict"] == "pass" for r in out.rows) * 2 <= len(out.rows):
@@ -123,6 +125,7 @@ async def _prove(router: Router, site: str, searches: Searches, trial: Path) -> 
                 "url": url,
                 "why": str(res.meta.get("site_search")),
                 "bad_links": bad,
+                "blocked": any(a.outcome == Outcome.BLOCKED for a in res.attempts),
                 "sample": items[:1],
             }
 
@@ -131,19 +134,26 @@ def _failed(home: Path, site: str) -> Path:
     return _file(home / "onboarding", site)
 
 
-def last_failure(home: Path, site: str) -> str | None:
-    """Why the last try failed, as long as it isn't time for another."""
+@dataclass(frozen=True)
+class Failure:
+    why: str
+    blocked: bool
+
+
+def last_failure(home: Path, site: str) -> Failure | None:
+    """How the last try failed, as long as it isn't time for another."""
     path = _failed(home, site)
     if not path.is_file():
         return None
     said = json.loads(path.read_text())
-    return str(said["why"]) if said["until"] > time.time() else None
+    return Failure(str(said["why"]), bool(said["blocked"])) if said["until"] > time.time() else None
 
 
-def _remember(home: Path, site: str, why: str, seconds: float) -> None:
+def _remember(home: Path, site: str, failure: Failure, seconds: float) -> None:
     path = _failed(home, site)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"why": why, "until": time.time() + seconds}) + "\n")
+    said = {"why": failure.why, "blocked": failure.blocked, "until": time.time() + seconds}
+    path.write_text(json.dumps(said) + "\n")
 
 
 def wanted(s: Settings, site: str, f: Filters) -> bool:
@@ -157,14 +167,14 @@ def wanted(s: Settings, site: str, f: Filters) -> bool:
     return load(site, s.home) is None
 
 
-async def ensure(router: Router, s: Settings, site: str, f: Filters) -> tuple[SiteRecipe | None, str]:
-    """(the site's recipe, set up now if needed; why there is none)"""
+async def ensure(router: Router, s: Settings, site: str, f: Filters) -> SiteRecipe | Failure:
+    """The site's recipe, set up now if needed, or why there is none."""
     async with _one_at_a_time:
         if recipe := load(site, s.home):  # another search has just set it up
-            return recipe, ""
+            return recipe
         searches = searches_for(f)
         if searches is None or not wanted(s, site, f):
-            return None, last_failure(s.home, site) or "no setup for this search"
+            return last_failure(s.home, site) or Failure("no setup for this search", False)
         log.warning("%s is new: setting it up first, this takes some minutes", site)
         ai, t = make_ai(s), time.monotonic()
         wait = s.onboarding_retry_days * 86400.0
@@ -185,7 +195,8 @@ async def ensure(router: Router, s: Settings, site: str, f: Filters) -> tuple[Si
         if got.recipe:
             _failed(s.home, site).unlink(missing_ok=True)
             log.warning("%s is set up after %.1f minutes", site, minutes)
-            return got.recipe, ""
-        _remember(s.home, site, why, wait)
+            return got.recipe
+        failure = Failure(why, got.blocked)
+        _remember(s.home, site, failure, wait)
         log.warning("%s is not set up after %.1f minutes: %s", site, minutes, why)
-        return None, why
+        return failure

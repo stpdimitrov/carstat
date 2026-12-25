@@ -199,8 +199,9 @@ site's own count. A name the site doesn't have ends `needs_human`; a page that n
 answers from it. The model gets 3 standard searches to work with; the recipe is kept only when 5 others it never saw
 pass twice, with their links opened. This takes some minutes (at most `CARSTAT_ONBOARDING_TIMEOUT_S`, 1800); a queued
 job waits in the browser pool. It happens only when a model is configured, for the kinds of things listed in
-`carstat/recipes/searches.json`, and never for a site whose route you already approved. After a failure the search goes
-on the general way (below), and the next try is after `CARSTAT_ONBOARDING_RETRY_DAYS` (7); the reason is in
+`carstat/recipes/searches.json`, and never for a site whose route you already approved. When the site
+blocks the setup (a bot check, say), the search stops there with `needs_human` and says so; it doesn't go on to the
+stealth route. After any other failure the search goes on the general way (below). The next try is after `CARSTAT_ONBOARDING_RETRY_DAYS` (7); the reason is in
 `<CARSTAT_HOME>/onboarding/`. `carstat recipe learn SITE` tries again at once. `CARSTAT_ONBOARDING=false` turns it off.
 
 The model: `CARSTAT_LLM_API_KEY`, or `CARSTAT_LLM_PROVIDER=claude-code` for

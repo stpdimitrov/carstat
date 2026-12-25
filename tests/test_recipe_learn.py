@@ -44,7 +44,7 @@ class Shop:
         self.log, self.ids, self.moves = [], ids, moves
 
     def skip_reason(self, req, profile):
-        return None
+        return None if req.url else "no url"
 
     def cards(self, name, q):
         lo, hi, cap = (int(q.get(k, [d])[0]) for k, d in (("from", 0), ("to", 9999), ("max", 10**9)))
@@ -791,7 +791,7 @@ async def test_a_site_that_fails_the_proof_is_not_used_and_not_tried_again(new_s
     model, _shop, router = new_site(submit(), submit(), shop=NoFocus())
     res, _ = await site_search.fetch(router, ASK)
     assert "recipe" not in res.meta and load("cars.example", tmp_path) is None
-    assert "Ford Focus" in onboard.last_failure(tmp_path, "cars.example")
+    assert "Ford Focus" in onboard.last_failure(tmp_path, "cars.example").why
     await site_search.fetch(router, ASK)
     assert len(model.steps) == 1
 
@@ -818,3 +818,43 @@ async def test_a_model_that_cannot_answer_is_asked_again_sooner(new_site, tmp_pa
     await site_search.fetch(router, ASK)
     kept = json.loads((tmp_path / "onboarding" / "cars.example.json").read_text())
     assert "limit" in kept["why"] and kept["until"] - time.time() <= onboard.AI_RETRY_S
+
+
+class Guarded(Town):
+    """Every page is behind a bot check, or only those of one model."""
+
+    def __init__(self, only=""):
+        super().__init__()
+        self.only = only
+
+    async def run(self, req, profile):
+        if self.only in req.url:
+            self.log.append(req.url)
+            return AdapterResult(outcome=Outcome.BLOCKED, status_code=403, final_url=req.url, detail="bot check")
+        return await super().run(req, profile)
+
+
+class Stealth(Town):
+    route = Route.STEALTH
+
+
+@pytest.mark.parametrize("only", ["", "volkswagen", "ford"])  # the front page, the setup, the proof
+async def test_a_bot_check_ends_the_search_and_the_next_ones(new_site, tmp_path, only):
+    guarded, stealth = Guarded(only), Stealth()
+    give_up = {"action": "give_up", "why": "blocked"}
+    new_site(submit(), give_up, shop=guarded)
+    router = Router([guarded, stealth], MemoryProfileStore())
+    ask = ASK.model_copy(update={"max_route": Route.STEALTH})
+    for _ in range(2):  # the second search meets the remembered failure
+        res, _url = await site_search.fetch(router, ask)
+        assert res.status == JobStatus.NEEDS_HUMAN and "blocks automated access" in res.meta["site_search"]
+    assert onboard.last_failure(tmp_path, "cars.example").blocked and stealth.log == []
+
+
+async def test_a_set_up_site_that_starts_to_block_is_not_worked_around(tmp_path):
+    await setup(tmp_path, submit())
+    guarded, stealth = Guarded(), Stealth()
+    router = Router([guarded, stealth], MemoryProfileStore())
+    ask = ASK.model_copy(update={"max_route": Route.STEALTH})
+    res, _ = await replay(router, load("cars.example", tmp_path), ask, parse(ASK.query))
+    assert res.status != JobStatus.DONE and guarded.log and stealth.log == []

@@ -63,6 +63,8 @@ async def replay(
         return *ways[0], urls[0]
 
     slots, expect, first_url = *ways[0], urls[0]
+    # a set-up site that starts to block is reported, not worked around
+    top = Route.STEALTH if recipe.route == "stealth" else min(req.max_route, Route.BROWSER)
     seen: dict[str, dict[str, Any]] = {}
     bad: list[str] = []
     rows = unsure = 0
@@ -80,6 +82,7 @@ async def replay(
                     "url": page_on(recipe, landed, page) if landed else build_url(recipe, slots, f, page),
                     "query": None,
                     "start_route": Route[recipe.route.upper()],
+                    "max_route": top,
                     "selectors": {},
                 }
             )
