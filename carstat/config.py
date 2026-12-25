@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     store_raw_bodies: bool = True
     # replay the site's recipe (carstat/recipes/sites) for site + query, where there is one: no guessing, no model
     recipes: bool = True
+    # a search on a site without a recipe sets that site up first, when there is a model for it (below)
+    onboarding: bool = True
+    onboarding_timeout_s: int = 1800
+    onboarding_retry_days: float = 7  # after a failed setup
     # The model that sets up a new site (carstat/recipes/learn.py); replaying a recipe never calls one.
     # Any server speaking Anthropic's Messages API; unset: Anthropic. OpenRouter: https://openrouter.ai/api
     # "claude-code": the Claude Code command on this machine with the owner's own sign-in, for their own use;
@@ -111,6 +115,11 @@ class Settings(BaseSettings):
         if not isinstance(v, str):
             return v
         return json.loads(v) if v.lstrip().startswith("[") else [m.strip() for m in v.split(",") if m.strip()]
+
+    @property
+    def browser_task_timeout_s(self) -> int:
+        """A browser job may first set its site up."""
+        return self.browser_job_timeout_s + (self.onboarding_timeout_s if self.recipes and self.onboarding else 0)
 
     @property
     def reprobe_after(self) -> timedelta:

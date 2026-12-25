@@ -195,8 +195,15 @@ paging, with no guessing and no model. Each entry is checked against the query a
 site's own count. A name the site doesn't have ends `needs_human`; a page that no longer fits ends `needs_review`.
 `CARSTAT_RECIPES=false` turns this off.
 
-`carstat recipe learn SITE -q "..." -q "..." -q "..."` lets a model set up another site. Its recipe is kept only when
-the test searches pass on the live site. The model: `CARSTAT_LLM_API_KEY`, or `CARSTAT_LLM_PROVIDER=claude-code` for
+**New sites are set up by themselves.** The first search that names a site without a recipe sets that site up, then
+answers from it. The model gets 3 standard searches to work with; the recipe is kept only when 5 others it never saw
+pass twice, with their links opened. This takes some minutes (at most `CARSTAT_ONBOARDING_TIMEOUT_S`, 1800); a queued
+job waits in the browser pool. It happens only when a model is configured, for the kinds of things listed in
+`carstat/recipes/searches.json`, and never for a site whose route you already approved. After a failure the search goes
+on the general way (below), and the next try is after `CARSTAT_ONBOARDING_RETRY_DAYS` (7); the reason is in
+`<CARSTAT_HOME>/onboarding/`. `carstat recipe learn SITE` tries again at once. `CARSTAT_ONBOARDING=false` turns it off.
+
+The model: `CARSTAT_LLM_API_KEY`, or `CARSTAT_LLM_PROVIDER=claude-code` for
 the Claude Code sign-in of this machine's owner (their own use only; it counts toward their plan). The setup never
 uses the stealth route or its challenge solver, and stops at a site that blocks it.
 

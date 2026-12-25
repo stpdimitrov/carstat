@@ -1,0 +1,13 @@
+[
+  {
+    "names": ["abarth", "alfa romeo", "alpine", "aston martin", "audi", "bentley", "bmw", "byd", "cadillac", "chevrolet", "chrysler", "citroen", "cupra", "dacia", "daewoo", "daihatsu", "dodge", "ferrari", "fiat", "ford", "genesis", "gmc", "honda", "hyundai", "infiniti", "isuzu", "iveco", "jaguar", "jeep", "kia", "lada", "lamborghini", "lancia", "land rover", "lexus", "lincoln", "lotus", "lynk co", "maserati", "mazda", "mercedes", "mercedes benz", "mg", "mini cooper", "mitsubishi", "nissan", "opel", "peugeot", "polestar", "porsche", "ram 1500", "range rover", "renault", "rolls royce", "rover", "saab", "seat leon", "seat ibiza", "seat ateca", "seat arona", "skoda", "smart fortwo", "smart forfour", "ssangyong", "subaru", "suzuki", "tesla", "toyota", "vauxhall", "volkswagen", "volvo", "vw"],
+    "setup": ["Volkswagen Golf from 2016 to 2020", "Skoda Octavia from 2017 to 2021", "BMW X5 from 2015 to 2021"],
+    "proof": [
+      ["Ford Focus from 2016 to 2019", 2],
+      ["Audi A4 from 2017 to 2020", 2],
+      ["Toyota Corolla from 2019 to 2022", 0],
+      ["Alfa Romeo Giulietta from 2014 to 2018", 0],
+      ["BMW 3 Series from 2017 to 2019", 2]
+    ]
+  }
+]

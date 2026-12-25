@@ -91,6 +91,9 @@ class ClaudeCodeAI:
                 proc.kill()
                 await proc.wait()
                 raise AIError(f"Claude Code gave no answer in {ANSWER_S} s") from e
+            except asyncio.CancelledError:
+                proc.kill()
+                raise
         try:
             data = json.loads(out)
             text = str(data["result"])

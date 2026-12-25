@@ -94,6 +94,7 @@ class Learned:
     steps: list[str] = field(default_factory=list)
     why: str = ""  # why there is no recipe
     refused: list[str] = field(default_factory=list)  # test searches the site has no name for
+    ai_failed: bool = False  # it ended because no model answered
 
 
 async def link_problem(router: Router, item: dict[str, Any]) -> str | None:
@@ -391,7 +392,7 @@ class Learner:
             try:
                 text = await self.ai.ask(SYSTEM, _trim(log_))
             except AIError as e:
-                out.why = str(e)
+                out.why, out.ai_failed = str(e), True
                 return out
             try:
                 step = _answer(text)

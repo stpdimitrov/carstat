@@ -1,7 +1,10 @@
 """Setting up a new site: the model is scripted here; what matters is what the code accepts and refuses."""
 
+import asyncio
 import json
 import re
+import time
+from typing import ClassVar
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
@@ -10,9 +13,11 @@ import pytest
 from carstat.config import Settings
 from carstat.core.models import AdapterResult, FetchRequest, JobStatus, Outcome, Route
 from carstat.core.router import MemoryProfileStore, Router
+from carstat.core.router.profiles import SiteProfile
+from carstat.discovery import site_search
 from carstat.discovery.query import parse
 from carstat.recipes import ai as ai_module
-from carstat.recipes import load, replay
+from carstat.recipes import load, onboard, replay
 from carstat.recipes.ai import AIError, MessagesAI, make_ai
 from carstat.recipes.learn import learn
 from carstat.recipes.model import Name, SiteRecipe, UnknownModel, build_url, dig, norm, read_page, resolve
@@ -715,3 +720,101 @@ async def test_a_field_missing_from_the_data_is_read_from_the_page(tmp_path):
     assert "Change only fields.year" in told and "HTML 'article.card.big' (20 on the page)" in told
     assert re.search(r"span\.y: 20\d\d", told)
     assert got.recipe is not None, got.steps
+
+
+class Town(Shop):
+    """A shop with every model of the standard searches."""
+
+    stock: ClassVar = {
+        ("ford", "focus"): "Ford Focus",
+        ("audi", "a4"): "Audi A4",
+        ("toyota", "corolla"): "Toyota Corolla",
+        ("alfa-romeo", "giulietta"): "Alfa Romeo Giulietta",
+        ("bmw", "3-series"): "BMW 3 Series",
+        ("bmw", "x5"): "BMW X5",
+    }
+
+    async def run(self, req, profile):
+        parts = urlsplit(req.url)
+        path = tuple(p for p in unquote(parts.path).split("/") if p)
+        body = None
+        if path[1:] in self.stock:
+            name = self.stock[path[1:]]
+            body = self.cards(name, parse_qs(parts.query)).replace("/ad/", f"/car/{'-'.join(path[1:])}/")
+        elif path[:1] == ("car",):
+            body = f"<h1>{next(v for k, v in self.stock.items() if '-'.join(k) == path[1])} 1.5</h1>"
+        if body is None:
+            return await super().run(req, profile)
+        self.log.append(req.url)
+        raw = f"<html><body>{body}</body></html>".encode()
+        return AdapterResult(outcome=Outcome.OK, status_code=200, final_url=req.url, raw=raw)
+
+
+@pytest.fixture
+def new_site(monkeypatch, tmp_path):
+    """Search a site without a recipe; the model says the given lines."""
+    monkeypatch.setenv("CARSTAT_HOME", str(tmp_path))
+
+    def start(*steps, shop=None):
+        model = Script(*steps)
+        model.aclose = lambda: asyncio.sleep(0)
+        monkeypatch.setattr("carstat.recipes.onboard.make_ai", lambda s: model)
+        shop = shop or Town()
+        return model, shop, Router([shop], MemoryProfileStore())
+
+    return start
+
+
+ASK = FetchRequest(site="cars.example", query="Skoda Octavia from 2012 to 2014", max_route=Route.BROWSER)
+
+
+async def test_the_first_search_on_a_new_site_sets_it_up(new_site, tmp_path):
+    model, _shop, router = new_site(submit())
+    res, _ = await site_search.fetch(router, ASK)
+    assert res.status == JobStatus.DONE and len(res.data["items"]) == 60, res.meta
+    assert res.meta["recipe"] == "cars.example@1" and load("cars.example", tmp_path)
+    again, _ = await site_search.fetch(router, ASK)  # no model left to ask
+    assert again.meta["recipe"] == "cars.example@1" and not model.steps
+
+
+async def test_a_light_worker_leaves_the_setup_to_the_browser_pool(new_site):
+    model, _shop, router = new_site(submit())
+    res, url = await site_search.fetch(router, ASK.model_copy(update={"pool_max": Route.HTTP}))
+    assert (res.status, res.next_route, url) == (JobStatus.ESCALATE, Route.BROWSER, None) and model.steps
+
+
+async def test_a_site_that_fails_the_proof_is_not_used_and_not_tried_again(new_site, tmp_path):
+    class NoFocus(Town):
+        def cards(self, name, q):
+            return super().cards("Ford Fiesta" if name == "Ford Focus" else name, q)
+
+    model, _shop, router = new_site(submit(), submit(), shop=NoFocus())
+    res, _ = await site_search.fetch(router, ASK)
+    assert "recipe" not in res.meta and load("cars.example", tmp_path) is None
+    assert "Ford Focus" in onboard.last_failure(tmp_path, "cars.example")
+    await site_search.fetch(router, ASK)
+    assert len(model.steps) == 1
+
+
+async def test_only_known_kinds_and_open_sites_are_set_up(new_site, tmp_path):
+    _model, _shop, router = new_site()
+    s = Settings(home=tmp_path)
+    assert onboard.wanted(s, "cars.example", parse("Skoda Octavia"))
+    assert not onboard.wanted(s, "cars.example", parse("mini desk lamp"))
+    assert not onboard.wanted(s, "sauto.cz", parse("Skoda Octavia"))  # has a recipe
+    assert not onboard.wanted(Settings(home=tmp_path, onboarding=False), "cars.example", parse("Skoda Octavia"))
+    await router.profiles.put(SiteProfile(domain="cars.example", confirmed_routes=["browse"]))
+    await site_search.fetch(router, ASK)  # a person approved a way already: the model has no line to say
+    assert onboard.last_failure(tmp_path, "cars.example") is None
+
+
+async def test_a_model_that_cannot_answer_is_asked_again_sooner(new_site, tmp_path):
+    model, _shop, router = new_site()
+
+    async def limit(system, messages):
+        raise AIError("limit reached")
+
+    model.ask = limit
+    await site_search.fetch(router, ASK)
+    kept = json.loads((tmp_path / "onboarding" / "cars.example.json").read_text())
+    assert "limit" in kept["why"] and kept["until"] - time.time() <= onboard.AI_RETRY_S
