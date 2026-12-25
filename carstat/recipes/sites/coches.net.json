@@ -1,0 +1,82 @@
+{
+  "domain": "coches.net",
+  "version": 1,
+  "route": "browser",
+  "url": "https://www.coches.net/segunda-mano/?MakeIds%5B0%5D={make}&ModelIds%5B0%5D={model}",
+  "ranges": {
+    "year_min": "MinYear",
+    "year_max": "MaxYear",
+    "price_min": "MinPrice",
+    "price_max": "MaxPrice"
+  },
+  "paging": {
+    "param": "pg",
+    "size": 30
+  },
+  "source": {
+    "kind": "assigned",
+    "name": "window.__staticRouterHydrationData"
+  },
+  "items": "loaderData.*.initialResults.items",
+  "total": "loaderData.*.initialResults.totalResults",
+  "fields": {
+    "title": "title",
+    "url": "url",
+    "year": "year",
+    "price": "price",
+    "make": "make",
+    "model": "model",
+    "mileage": "km",
+    "fuel": "fuelType",
+    "location": "location.mainProvince"
+  },
+  "names": {
+    "seat": {
+      "slots": {
+        "make": "39"
+      },
+      "expect": {
+        "make": "seat"
+      },
+      "children": {
+        "leon": {
+          "slots": {
+            "model": "410"
+          },
+          "expect": {
+            "model": "leon"
+          }
+        },
+        "ibiza": {
+          "slots": {
+            "model": "2"
+          },
+          "expect": {
+            "model": "ibiza"
+          }
+        }
+      }
+    },
+    "volkswagen": {
+      "slots": {
+        "make": "47"
+      },
+      "expect": {
+        "make": "volkswagen"
+      },
+      "aliases": [
+        "vw"
+      ],
+      "children": {
+        "golf": {
+          "slots": {
+            "model": "89"
+          },
+          "expect": {
+            "model": "golf"
+          }
+        }
+      }
+    }
+  }
+}

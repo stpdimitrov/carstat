@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from pathlib import Path
+from typing import Annotated, Literal
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -28,6 +31,20 @@ class Settings(BaseSettings):
     # Storage
     database_url: str = "postgresql+psycopg://carstat:carstat@localhost:5432/carstat"
     store_raw_bodies: bool = True
+    # replay the site's recipe (carstat/recipes/sites) for site + query, where there is one: no guessing, no model
+    recipes: bool = True
+    # The model that sets up a new site (carstat/recipes/learn.py); replaying a recipe never calls one.
+    # Any server speaking Anthropic's Messages API; unset: Anthropic. OpenRouter: https://openrouter.ai/api
+    # "claude-code": the Claude Code command on this machine with the owner's own sign-in, for their own use;
+    # no key is read or stored, and it counts toward their plan's limits
+    llm_provider: Literal["api", "claude-code"] = "api"
+    claude_code_model: str = "sonnet"
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str = "claude-haiku-5-5"
+    llm_free_only: bool = False  # refuse any model that isn't an OpenRouter ":free" one
+    # tried in order when a model is rate-limited or gone (comma-separated or a JSON list)
+    llm_fallback_models: Annotated[list[str], NoDecode] = []
     # Normalizer
     llm_extraction: bool = False  # pluggable LLM extractor, off by default
     # Extra schema/site-mapping plugin modules, comma-separated (read by normalize.registry at load)
@@ -87,6 +104,13 @@ class Settings(BaseSettings):
     llm_judge_api_key: str | None = None
     llm_judge_timeout_s: float = 180
     golden_file: Path | None = None  # saved test queries; default <home>/golden.json
+
+    @field_validator("llm_fallback_models", mode="before")
+    @classmethod
+    def _models_list(cls, v: object) -> object:
+        if not isinstance(v, str):
+            return v
+        return json.loads(v) if v.lstrip().startswith("[") else [m.strip() for m in v.split(",") if m.strip()]
 
     @property
     def reprobe_after(self) -> timedelta:

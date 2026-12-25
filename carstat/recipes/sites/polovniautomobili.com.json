@@ -1,0 +1,34 @@
+{
+  "domain": "polovniautomobili.com",
+  "version": 2,
+  "url": "https://www.polovniautomobili.com/auto-oglasi/pretraga?brand={make}&model[]={model}",
+  "ranges": {
+    "year_min": "yearFrom",
+    "year_max": "yearTo",
+    "price_min": "priceFrom",
+    "price_max": "priceTo"
+  },
+  "paging": {
+    "param": "page",
+    "size": 25,
+    "landed": true
+  },
+  "source": {
+    "kind": "script",
+    "name": "__NEXT_DATA__"
+  },
+  "items": "props.pageProps.searchResults.results",
+  "total": "props.pageProps.searchResults.totalItems",
+  "fields": {
+    "title": "title",
+    "url": "link:id",
+    "year": "year",
+    "price": "price",
+    "make": "brand",
+    "model": "model",
+    "mileage": "mileage",
+    "fuel": "fuel",
+    "location": "city"
+  },
+  "slug": "-"
+}
