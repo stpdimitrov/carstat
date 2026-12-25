@@ -324,6 +324,11 @@ class Learner:
         if recipe and not problems:
             return recipe, "passed"
         self.failed[said] = "The test failed: " + "; ".join(problems)
+        if "can't search for" in problems[-1] and "names_from" in raw:
+            self.failed[said] += (
+                '. names_from has the makes but no models. Unless you have seen a list of models, use "slug" instead: '
+                "the words then go into the address as they are, and the test shows whether the site takes them"
+            )
         if field := re.search(r"(\d+) misfits: (\w+) is None$", problems[-1]):
             self.failed[said] += (
                 f". The address, the paging and the entries work. Change only fields.{field.group(2)}, which finds "

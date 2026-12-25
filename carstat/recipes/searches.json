@@ -7,7 +7,7 @@
       ["Audi A4 from 2017 to 2020", 2],
       ["Toyota Corolla from 2019 to 2022", 0],
       ["Alfa Romeo Giulietta from 2014 to 2018", 0],
-      ["BMW 3 Series from 2017 to 2019", 2]
+      ["BMW 3 Series from 2017 to 2019", 2, "group"]
     ]
   }
 ]

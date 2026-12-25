@@ -20,7 +20,7 @@ from carstat.recipes import ai as ai_module
 from carstat.recipes import load, onboard, replay
 from carstat.recipes.ai import AIError, MessagesAI, make_ai
 from carstat.recipes.learn import learn
-from carstat.recipes.model import Name, SiteRecipe, UnknownModel, build_url, dig, norm, read_page, resolve
+from carstat.recipes.model import Name, SiteRecipe, UnknownModel, build_url, dig, misfit, norm, read_page, resolve
 from carstat.recipes.names import _models
 from carstat.recipes.observe import describe, grep
 
@@ -872,3 +872,35 @@ async def test_a_wrong_turn_gets_a_second_try_and_every_step_is_kept(new_site, t
         assert "recipe" not in res.meta and "is not set up" in str(res.meta["site_search"])
     kept = json.loads((tmp_path / "onboarding" / "cars.example.json").read_text())
     assert [x for x in kept["steps"] if x.startswith("try")] == ["try 1", "try 2"] and "lost" in str(kept["steps"])
+
+
+def test_a_model_counts_for_its_group():
+    f = parse("BMW 3 Series")
+    for model, group, fits in (
+        ("320 GT", "3 series", True),
+        ("318d", "Série 3", True),
+        ("M3", "3 series", True),
+        ("X3", "3 series", False),
+        ("530", "3 series", False),
+        ("3000", "3 series", False),
+        ("C 220", "c class", True),
+        ("CLA 200", "c class", False),
+        ("E 200", "c class", False),
+        ("Golf", "polo", False),
+    ):
+        item = {"title": "a car, 300 hp", "url": "u", "model": model}
+        assert (misfit(item, f, {"model": group}) is None) == fits, (model, group)
+    assert misfit({"title": "BMW 530, 300 hp", "url": "u"}, f, {"model": "3 series"})  # a title says too little
+
+
+async def test_a_site_without_a_group_name_still_goes_into_service(new_site):
+    class NoGroups(Town):
+        def cards(self, name, q):
+            return super().cards("BMW anything" if name == "BMW 3 Series" else name, q)
+
+    _model, _shop, router = new_site(submit(), shop=NoGroups())
+    res, _ = await site_search.fetch(router, ASK)
+    assert res.meta["recipe"] and len(res.data["items"]) == 60
+    held, _ = await site_search.fetch(router, ASK.model_copy(update={"query": "BMW 3 Series from 2017 to 2019"}))
+    assert held.status not in (JobStatus.DONE, JobStatus.NO_DATA) and not held.data
+    assert "don't fit" in held.meta["site_search"]

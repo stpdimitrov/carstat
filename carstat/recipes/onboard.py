@@ -26,7 +26,8 @@ from carstat.recipes.run import replay
 
 log = logging.getLogger(__name__)
 # Kinds of things people search for: the names that tell the kind, 3 searches for the setup, and others that prove
-# it, each with a page limit (0: all pages)
+# it, each with a page limit (0: all pages). "group": a name for several models, which a site may not know; when that
+# one finds nothing that fits, the site still goes into service and such a search says it can't be done
 SEARCHES = Path(__file__).parent / "searches.json"
 MAX_STEPS = 24
 TRIES = 2  # setups from scratch: a model that took a wrong turn seldom takes it twice
@@ -40,13 +41,13 @@ Row = dict[str, Any]
 @dataclass(frozen=True)
 class Searches:
     setup: list[str]
-    proof: list[tuple[str, int]]
+    proof: list[tuple[str, int, bool]]  # query, pages, is it a group
 
 
 def standard() -> Searches:
     """The searches of the first kind."""
     kind = json.loads(SEARCHES.read_text())[0]
-    return Searches(kind["setup"], [(q, n) for q, n in kind["proof"]])
+    return Searches(kind["setup"], [(q, n, bool(group)) for q, n, *group in kind["proof"]])
 
 
 def searches_for(f: Filters) -> Searches | None:
@@ -54,7 +55,7 @@ def searches_for(f: Filters) -> Searches | None:
     words = f" {asked(f)} "
     for kind in json.loads(SEARCHES.read_text()):
         if any(f" {norm(n)} " in words for n in kind["names"]):
-            return Searches(kind["setup"], [(q, n) for q, n in kind["proof"]])
+            return Searches(kind["setup"], [(q, n, bool(group)) for q, n, *group in kind["proof"]])
     return None
 
 
@@ -110,7 +111,7 @@ async def onboard(
 
 async def _prove(router: Router, site: str, searches: Searches, trial: Path) -> Any:
     for n in (1, 2):
-        for query, pages in searches.proof:
+        for query, pages, group in searches.proof:
             recipe = load(site, trial)
             assert recipe is not None
             req = FetchRequest(site=site, query=query, max_pages=pages, max_route=Route.BROWSER)
@@ -120,6 +121,9 @@ async def _prove(router: Router, site: str, searches: Searches, trial: Path) -> 
             links = [await link_problem(router, items[x]) for x in sorted(opened)]
             bad = [x for x in links if x]
             refused = res.status == JobStatus.NEEDS_HUMAN and url is None  # the site's own list has no such name
+            blocked = any(a.outcome == Outcome.BLOCKED for a in res.attempts)
+            if group and res.status not in (JobStatus.DONE, JobStatus.NO_DATA) and not blocked:
+                refused = True  # said plainly: no wrong entries and no false "none" come out of it
             yield {
                 "site": site,
                 "round": n,
@@ -132,7 +136,7 @@ async def _prove(router: Router, site: str, searches: Searches, trial: Path) -> 
                 "url": url,
                 "why": str(res.meta.get("site_search")),
                 "bad_links": bad,
-                "blocked": any(a.outcome == Outcome.BLOCKED for a in res.attempts),
+                "blocked": blocked,
                 "sample": items[:1],
             }
 
