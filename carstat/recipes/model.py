@@ -148,15 +148,17 @@ def _file(folder: Path, domain: str) -> Path:
 
 
 def load(domain: str, home: Path | None = None) -> SiteRecipe | None:
-    """The site's recipe: one learned on this machine (<home>/recipes) wins over one shipped with the code."""
+    """The site's recipe: the newer of the one kept on this machine (<home>/recipes) and the one shipped with the
+    code. The machine's own copy wins a tie: it also holds the names read so far."""
+    found: list[SiteRecipe] = []
     for folder in ([home / "recipes"] if home else []) + [SITES]:
         try:
             path = _file(folder, domain)
         except RecipeError:
             return None
         if path.is_file():
-            return SiteRecipe.model_validate_json(path.read_text())
-    return None
+            found.append(SiteRecipe.model_validate_json(path.read_text()))
+    return max(found, key=lambda r: r.version, default=None)
 
 
 def save(recipe: SiteRecipe, home: Path) -> Path:

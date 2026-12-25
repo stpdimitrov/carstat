@@ -14,7 +14,7 @@ from carstat.core.router import MemoryProfileStore, Router
 from carstat.discovery import site_search
 from carstat.discovery.query import Filters, parse
 from carstat.recipes import load, replay
-from carstat.recipes.model import RecipeError, build_url, read_page, resolve
+from carstat.recipes.model import RecipeError, build_url, read_page, resolve, save
 from carstat.recipes.run import prove
 
 SITES = ["sauto.cz", "bilbasen.dk", "coches.net"]
@@ -174,12 +174,22 @@ def test_site_names_and_parameters():
         build_url(b, resolve(b, parse("VW Golf"))[0][0], Filters(price_max=9))
 
 
-async def test_site_search_uses_the_recipe_only_when_turned_on(monkeypatch):
+def test_the_newer_recipe_wins(tmp_path):
+    shipped = load("sauto.cz")
+    save(shipped.model_copy(update={"route": "browser"}), tmp_path)
+    assert load("sauto.cz", tmp_path).route == "browser"  # same version: the copy with the names read so far
+    save(shipped.model_copy(update={"version": shipped.version - 1, "route": "browser"}), tmp_path)
+    assert load("sauto.cz", tmp_path) == shipped
+
+
+async def test_site_search_uses_the_recipe_unless_turned_off(monkeypatch, tmp_path):
+    monkeypatch.setenv("CARSTAT_HOME", str(tmp_path))
     _recipe, site, router, req, _f = setup("sauto.cz")
+    monkeypatch.setenv("CARSTAT_RECIPES", "false")
     res, _url = await site_search.fetch(router, req)
     assert "recipe" not in res.meta
     site.log.clear()
-    monkeypatch.setenv("CARSTAT_RECIPES", "true")
+    monkeypatch.delenv("CARSTAT_RECIPES")
     res, _url = await site_search.fetch(router, req)
     assert res.meta["recipe"] == "sauto.cz@1" and all("/api/v1/" in u for u in site.log)
     unknown, _url = await site_search.fetch(router, req.model_copy(update={"query": "Tesla 3"}))

@@ -187,6 +187,19 @@ answer through api-anything that carries `total` / `total_pages` fields gets the
 query's leftover words runs over all pages. It stops early on a failed page, a bounce to the front page, a
 repeated page or a page with no new items; `stats.pagination` says how far it went.
 
+## Set-up sites (recipes)
+
+A site with a recipe (`carstat/recipes/sites/<domain>.json`, or one learned on this machine in
+`<CARSTAT_HOME>/recipes`) is searched the same way every time: the site's own search address, names, ranges and
+paging, with no guessing and no model. Each entry is checked against the query and the number of entries against the
+site's own count. A name the site doesn't have ends `needs_human`; a page that no longer fits ends `needs_review`.
+`CARSTAT_RECIPES=false` turns this off.
+
+`carstat recipe learn SITE -q "..." -q "..." -q "..."` lets a model set up another site. Its recipe is kept only when
+the test searches pass on the live site. The model: `CARSTAT_LLM_API_KEY`, or `CARSTAT_LLM_PROVIDER=claude-code` for
+the Claude Code sign-in of this machine's owner (their own use only; it counts toward their plan). The setup never
+uses the stealth route or its challenge solver, and stops at a site that blocks it.
+
 ## Wrong-data guards
 
 Nothing from a listing is stored until it passes these checks (`carstat/quality/`). A run that fails ends
@@ -202,7 +215,7 @@ alert goes out (`CARSTAT_ALERT_*`).
 3. **You approve each new route once.** The first site+query result over a route Carstat hasn't used for that
    site before (`search_url:<template>`, `form:<page>`, `browse`, `api:<site>:<op>`) is held. Approving stores it
    and locks the route; a later run that finds its listing another way is held again. A `search_url` you set via
-   PATCH counts as approved. `CARSTAT_REQUIRE_SITE_CONFIRMATION=false` turns this off.
+   PATCH counts as approved. Set-up sites skip this: test searches proved their route. `CARSTAT_REQUIRE_SITE_CONFIRMATION=false` turns this off.
 4. **AI second opinion (optional).** `uv sync --extra judge`, `ollama pull llama3.1`, `CARSTAT_LLM_JUDGE=true`:
    [ScrapeGraphAI](https://github.com/ScrapeGraphAI/Scrapegraph-ai) reads a new route's page (no second request)
    and says whether it's the result list for the query; its verdict is shown with the held job and a "no" is

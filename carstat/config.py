@@ -31,8 +31,8 @@ class Settings(BaseSettings):
     # Storage
     database_url: str = "postgresql+psycopg://carstat:carstat@localhost:5432/carstat"
     store_raw_bodies: bool = True
-    # replay the site's recipe (carstat/recipes/sites) for site + query, where there is one; no guessing there
-    recipes: bool = False
+    # replay the site's recipe (carstat/recipes/sites) for site + query, where there is one: no guessing, no model
+    recipes: bool = True
     # The model that sets up a new site (carstat/recipes/learn.py); replaying a recipe never calls one.
     # Any server speaking Anthropic's Messages API; unset: Anthropic. OpenRouter: https://openrouter.ai/api
     # "claude-code": the Claude Code command on this machine with the owner's own sign-in, for their own use;

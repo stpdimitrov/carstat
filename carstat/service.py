@@ -139,6 +139,8 @@ async def _confirm_gate(router: Router, req: FetchRequest, res: FetchResult) -> 
     key = res.meta.get("route_key")
     if res.status not in (JobStatus.DONE, JobStatus.NEEDS_REVIEW) or not key:
         return res
+    if res.meta.get("recipe"):  # the way was proven by test searches when the site was set up
+        return res
     domain = _site_of(req, res)
     profile = await router.profiles.get(domain) if domain else None
     confirmed = profile is not None and key in profile.confirmed_routes
