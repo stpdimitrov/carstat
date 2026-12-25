@@ -146,7 +146,7 @@ async def _run(st: WorkerState, job_id: str, pool: str, start_route: Route | Non
     else:
         stealthy = start_route == Route.STEALTH or bool(profile and profile.needs_stealth)
         rate = s_.stealth_rate_per_min if stealthy else s_.browser_rate_per_min
-        conc, lease = s_.browser_concurrency, s_.browser_job_timeout_s
+        conc, lease = s_.browser_concurrency, s_.browser_task_timeout_s
     if profile:
         rate = profile.rate_per_min or rate
         conc = profile.max_concurrency or conc

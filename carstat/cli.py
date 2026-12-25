@@ -290,22 +290,31 @@ def recipe() -> None:
 
 @recipe.command("learn")
 @click.argument("site")
-@click.option("-q", "--query", "queries", multiple=True, required=True, help="A test search; give 3 different ones.")
+@click.option("-q", "--query", "queries", multiple=True, help="A test search; give 3 different ones.")
 @click.option("--steps", default=16, show_default=True, help="Most answers the model may give.")
 def recipe_learn(site: str, queries: tuple[str, ...], steps: int) -> None:
     """Let the model set up SITE and keep the recipe if every test search passes on the live site.
 
+    Without -q the standard searches are used, and the site also has to pass others the model never saw. That is what
+    a search on a new site does by itself; this command tries again without waiting.
     The first query needs a year range that fills more than one page ("Skoda Octavia from 2018 to 2022").
     """
     from carstat.recipes.ai import AIError, make_ai
-    from carstat.recipes.learn import learn
+    from carstat.recipes.learn import Learned, learn
+    from carstat.recipes.onboard import onboard, standard
 
     async def go() -> bool:
         s = get_settings()
         ai = make_ai(s)
         try:
             async with build_app(use_db=False) as app:
-                got = await learn(app.router, ai, site, queries, s.home, max_steps=steps)
+                if queries:
+                    got = await learn(app.router, ai, site, queries, s.home, max_steps=steps)
+                else:
+                    done = await onboard(app.router, ai, site, standard(), s.home, max_steps=steps)
+                    got = done.learned or Learned(site=site)
+                    got.recipe, got.path, got.why, got.steps = done.recipe, done.path, done.why, done.steps
+                    got.steps += [json.dumps(row, ensure_ascii=False) for row in done.rows]
         finally:
             await ai.aclose()
         for line in got.steps:

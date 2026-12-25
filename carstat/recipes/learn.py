@@ -94,6 +94,8 @@ class Learned:
     steps: list[str] = field(default_factory=list)
     why: str = ""  # why there is no recipe
     refused: list[str] = field(default_factory=list)  # test searches the site has no name for
+    ai_failed: bool = False  # it ended because no model answered
+    blocked: bool = False  # the site blocked an address on the way
 
 
 async def link_problem(router: Router, item: dict[str, Any]) -> str | None:
@@ -322,6 +324,11 @@ class Learner:
         if recipe and not problems:
             return recipe, "passed"
         self.failed[said] = "The test failed: " + "; ".join(problems)
+        if "can't search for" in problems[-1] and "names_from" in raw:
+            self.failed[said] += (
+                '. names_from has the makes but no models. Unless you have seen a list of models, use "slug" instead: '
+                "the words then go into the address as they are, and the test shows whether the site takes them"
+            )
         if field := re.search(r"(\d+) misfits: (\w+) is None$", problems[-1]):
             self.failed[said] += (
                 f". The address, the paging and the entries work. Change only fields.{field.group(2)}, which finds "
@@ -379,6 +386,11 @@ class Learner:
         return None, "action is open, grep, submit or give_up"
 
     async def learn(self, home: Path | None = None) -> Learned:
+        out = await self._learn(home)
+        out.blocked = out.recipe is None and bool(self.net.refused)
+        return out
+
+    async def _learn(self, home: Path | None) -> Learned:
         out = Learned(site=self.site)
         tests = "\n".join(f"- {q}" for q in self.queries)
         start = await self.open(f"https://www.{self.site}/", None)
@@ -391,7 +403,7 @@ class Learner:
             try:
                 text = await self.ai.ask(SYSTEM, _trim(log_))
             except AIError as e:
-                out.why = str(e)
+                out.why, out.ai_failed = str(e), True
                 return out
             try:
                 step = _answer(text)

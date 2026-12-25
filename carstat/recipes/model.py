@@ -23,7 +23,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from carstat.discovery.query import Filters
 
 SITES = Path(__file__).parent / "sites"
-# groups of names that mean the same, and patterns that do ("3 series", "serie 3"); {} is a short code
+# groups of names that mean the same, and patterns that do ("3 series", "serie 3"); {} is a short code.
+# members: what the models inside such a pattern are called, by the kind of code ("320 gt" is a "3 series")
 SPELLINGS = Path(__file__).parent / "spellings.json"
 RANGES = ("year_min", "year_max", "price_min", "price_max")
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
@@ -138,6 +139,18 @@ def spellings(text: str) -> list[str]:
             alone = [code] if len(code) > 1 and code.isalpha() else []
             return list(dict.fromkeys([said, *(p.replace("{}", code) for p, _rx in patterns), *alone]))
     return [said]
+
+
+def _member(name: Any, group: str) -> bool:
+    """Is it one of the models people mean by a group ("320 GT", "3 series")? Sites often state only the model."""
+    said = norm(group)
+    for patterns in _PATTERNS:
+        for _p, rx in patterns:
+            if m := rx.fullmatch(said):
+                code = m.group(1)
+                forms = [f for kind, fs in _SPELLED["members"] if re.fullmatch(kind, code) for f in fs]
+                return any(re.match(f.replace("{}", code) + r"(?![a-z0-9])", norm(name)) for f in forms)
+    return False
 
 
 def _file(folder: Path, domain: str) -> Path:
@@ -492,7 +505,8 @@ def misfit(item: dict[str, Any], f: Filters, expect: dict[str, str], slack: int 
         return "no title or link"
     for field, text in expect.items():
         own = item.get(field) or item["title"]  # a site without that field names it in the title
-        if not any(f" {said} " in f" {norm(own)} " for said in spellings(text)):
+        named = any(f" {said} " in f" {norm(own)} " for said in spellings(text))
+        if not named and not _member(item.get(field) or "", text):
             return f"{field} is {own!r}, not {text!r}"
     for lo, hi, field, give in ((f.year_min, f.year_max, "year", slack), (f.price_min, f.price_max, "price", 0)):
         if lo is None and hi is None:

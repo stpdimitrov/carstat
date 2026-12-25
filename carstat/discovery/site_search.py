@@ -491,6 +491,8 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
             return await replay(router, recipe, req, asked, cap=s.max_pages_cap, home=s.home)
     learned: dict[str, Any] = {}
     res, url = await _search(router, req, learned)
+    if res.meta.get("recipe"):  # a site set up just now: replay has its own checks
+        return res, url
     if res.status != JobStatus.DONE or not (wants_site_search(req) or req.filters is not None):
         return res, url  # a plain URL without filters is what the caller asked for: nothing to check it against
     domain = req.site.removeprefix("www.").strip("/") if wants_site_search(req) and req.site else res.domain
@@ -552,6 +554,27 @@ async def _search(router: Router, req: FetchRequest, learned: dict[str, Any]) ->
     attempts = list(first.attempts)
     notes: list[str] = [f"looking for {f.describe()}"] if f.has_ranges else []
     profile = await router.profiles.get(domain)
+    if not (profile and profile.confirmed_routes) and req.max_route >= Route.BROWSER:
+        from carstat.config import get_settings
+        from carstat.recipes import onboard, replay
+
+        # a new site is set up first, unless a person already approved a way to search it
+        s = get_settings()
+        failed = onboard.last_failure(s.home, domain)
+        if failed is None and onboard.wanted(s, domain, f):
+            if req.pool_max is not None and req.pool_max < Route.BROWSER:  # it takes a browser, and time
+                up = FetchResult(status=JobStatus.ESCALATE, domain=domain, attempts=attempts, next_route=Route.BROWSER)
+                return up, None
+            made = await onboard.ensure(router, s, domain, f)
+            if not isinstance(made, onboard.Failure):
+                return await replay(router, made, req, f, cap=s.max_pages_cap, home=s.home)
+            failed = made
+        if failed and failed.blocked:  # stop here: the general way may use the stealth route and its solver
+            why = f"{domain} blocks automated access, so it was not searched: {failed.why}"
+            meta = {"site_search": why, "bot_check": True}
+            return FetchResult(status=JobStatus.NEEDS_HUMAN, domain=domain, attempts=attempts, meta=meta), None
+        if failed:
+            notes.append(f"{domain} is not set up ({failed.why}), so searched the general way")
     template = profile.search_url if profile and not profile.search_url_unusable else None
     home: FetchResult | None = None
     route: dict[str, str] = {}  # route_key (which way the listing was found) and the browsed page, for the checks

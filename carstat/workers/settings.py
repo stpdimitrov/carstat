@@ -15,7 +15,7 @@ def worker_settings(pool: str, settings: Settings | None = None) -> type:
     s = settings or get_settings()
     light = pool == "light"
     fn = run_light if light else run_browser
-    timeout = s.light_job_timeout_s if light else s.browser_job_timeout_s
+    timeout = s.light_job_timeout_s if light else s.browser_task_timeout_s
 
     attrs: dict[str, Any] = {
         "functions": [func(fn, name=fn.__name__, timeout=timeout, max_tries=50)],  # deferrals count as tries
