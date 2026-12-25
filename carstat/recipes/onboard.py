@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 # it, each with a page limit (0: all pages)
 SEARCHES = Path(__file__).parent / "searches.json"
 MAX_STEPS = 24
+TRIES = 2  # setups from scratch: a model that took a wrong turn seldom takes it twice
 MAX_PAGES = 15  # of one proving search, on a site with very many entries
 AI_RETRY_S = 3600.0  # the model couldn't answer (a usage limit, say): that says nothing about the site
 _one_at_a_time = asyncio.Lock()
@@ -65,6 +66,7 @@ class Onboarded:
     blocked: bool = False  # the site blocks us: a search must not try another way in
     learned: Learned | None = None
     rows: list[Row] = field(default_factory=list)  # the proving searches
+    steps: list[str] = field(default_factory=list)  # all the model did, with the results
 
 
 async def onboard(
@@ -80,8 +82,13 @@ async def onboard(
 ) -> Onboarded:
     """Set the site up in <home>/trial, prove it there, then put it into <home>/recipes."""
     trial = home / "trial"
-    got = await learn(router, ai, site, searches.setup, trial, max_steps=max_steps, **kw)
-    out = Onboarded(why=got.why, blocked=got.blocked, learned=got)
+    steps: list[str] = []
+    for n in range(1, TRIES + 1):
+        got = await learn(router, ai, site, searches.setup, trial, max_steps=max_steps, **kw)
+        steps += [f"try {n}", *got.steps]
+        if got.recipe or got.blocked or got.ai_failed:
+            break
+    out = Onboarded(why=got.why, blocked=got.blocked, learned=got, steps=steps)
     if got.recipe is None:
         return out
     async for row in _prove(router, got.site, searches, trial):
@@ -149,11 +156,12 @@ def last_failure(home: Path, site: str) -> Failure | None:
     return Failure(str(said["why"]), bool(said["blocked"])) if said["until"] > time.time() else None
 
 
-def _remember(home: Path, site: str, failure: Failure, seconds: float) -> None:
+def _remember(home: Path, site: str, failure: Failure, seconds: float, got: Onboarded) -> None:
     path = _failed(home, site)
     path.parent.mkdir(parents=True, exist_ok=True)
     said = {"why": failure.why, "blocked": failure.blocked, "until": time.time() + seconds}
-    path.write_text(json.dumps(said) + "\n")
+    said |= {"steps": got.steps, "searches": got.rows}
+    path.write_text(json.dumps(said, indent=1, ensure_ascii=False) + "\n")
 
 
 def wanted(s: Settings, site: str, f: Filters) -> bool:
@@ -197,6 +205,6 @@ async def ensure(router: Router, s: Settings, site: str, f: Filters) -> SiteReci
             log.warning("%s is set up after %.1f minutes", site, minutes)
             return got.recipe
         failure = Failure(why, got.blocked)
-        _remember(s.home, site, failure, wait)
+        _remember(s.home, site, failure, wait, got)
         log.warning("%s is not set up after %.1f minutes: %s", site, minutes, why)
         return failure

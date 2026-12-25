@@ -858,3 +858,17 @@ async def test_a_set_up_site_that_starts_to_block_is_not_worked_around(tmp_path)
     ask = ASK.model_copy(update={"max_route": Route.STEALTH})
     res, _ = await replay(router, load("cars.example", tmp_path), ask, parse(ASK.query))
     assert res.status != JobStatus.DONE and guarded.log and stealth.log == []
+
+
+async def test_a_wrong_turn_gets_a_second_try_and_every_step_is_kept(new_site, tmp_path):
+    lost = {"action": "give_up", "why": "lost"}
+    model, _shop, router = new_site(lost, submit())
+    res, _ = await site_search.fetch(router, ASK)
+    assert res.meta["recipe"] and not model.steps
+    (tmp_path / "recipes" / "cars.example.json").unlink()
+    model.steps = [lost, lost]
+    for _ in range(2):  # the answer says each time that it came the general way
+        res, _ = await site_search.fetch(router, ASK)
+        assert "recipe" not in res.meta and "is not set up" in str(res.meta["site_search"])
+    kept = json.loads((tmp_path / "onboarding" / "cars.example.json").read_text())
+    assert [x for x in kept["steps"] if x.startswith("try")] == ["try 1", "try 2"] and "lost" in str(kept["steps"])

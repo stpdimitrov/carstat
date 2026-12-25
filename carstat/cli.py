@@ -313,7 +313,8 @@ def recipe_learn(site: str, queries: tuple[str, ...], steps: int) -> None:
                 else:
                     done = await onboard(app.router, ai, site, standard(), s.home, max_steps=steps)
                     got = done.learned or Learned(site=site)
-                    got.recipe, got.path, got.why = done.recipe, done.path, done.why
+                    got.recipe, got.path, got.why, got.steps = done.recipe, done.path, done.why, done.steps
+                    got.steps += [json.dumps(row, ensure_ascii=False) for row in done.rows]
         finally:
             await ai.aclose()
         for line in got.steps:

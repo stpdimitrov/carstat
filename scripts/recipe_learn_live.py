@@ -51,7 +51,7 @@ async def one(router: Router, settings: Settings, site: str) -> bool:
         "tokens": [ai.usage.input_tokens, ai.usage.output_tokens],
         "models": sorted(ai.usage.models),
         "refused": made.refused if made else [],
-        "steps": made.steps if made else [],
+        "steps": got.steps,
         "recipe": made.recipe.model_dump(exclude_defaults=True, exclude={"names"}) if made and made.recipe else None,
     }
     print(json.dumps(row, ensure_ascii=False), flush=True)

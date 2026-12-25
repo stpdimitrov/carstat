@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     # a search on a site without a recipe sets that site up first, when there is a model for it (below)
     onboarding: bool = True
     onboarding_timeout_s: int = 1800
-    onboarding_retry_days: float = 7  # after a failed setup
+    onboarding_retry_days: float = 1  # after a failed setup
     # The model that sets up a new site (carstat/recipes/learn.py); replaying a recipe never calls one.
     # Any server speaking Anthropic's Messages API; unset: Anthropic. OpenRouter: https://openrouter.ai/api
     # "claude-code": the Claude Code command on this machine with the owner's own sign-in, for their own use;

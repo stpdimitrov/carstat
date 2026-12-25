@@ -201,7 +201,7 @@ pass twice, with their links opened. This takes some minutes (at most `CARSTAT_O
 job waits in the browser pool. It happens only when a model is configured, for the kinds of things listed in
 `carstat/recipes/searches.json`, and never for a site whose route you already approved. When the site
 blocks the setup (a bot check, say), the search stops there with `needs_human` and says so; it doesn't go on to the
-stealth route. After any other failure the search goes on the general way (below). The next try is after `CARSTAT_ONBOARDING_RETRY_DAYS` (7); the reason is in
+stealth route. After any other failure the search goes on the general way (below). The next try is after `CARSTAT_ONBOARDING_RETRY_DAYS` (1); the reason and every step are in
 `<CARSTAT_HOME>/onboarding/`. `carstat recipe learn SITE` tries again at once. `CARSTAT_ONBOARDING=false` turns it off.
 
 The model: `CARSTAT_LLM_API_KEY`, or `CARSTAT_LLM_PROVIDER=claude-code` for
