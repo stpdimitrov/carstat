@@ -229,6 +229,16 @@ def resolve(recipe: SiteRecipe, f: Filters) -> list[Slots]:
     return [(slots, expect)]
 
 
+def covers(recipe: SiteRecipe, f: Filters) -> bool:
+    """False when the words are only missing from a list written by hand, which says nothing about the site."""
+    if not recipe.names or recipe.names_from:
+        return True
+    try:
+        return bool(resolve(recipe, f))
+    except RecipeError:
+        return False
+
+
 def build_url(recipe: SiteRecipe, slots: dict[str, str], f: Filters, page: int = 1) -> str:
     if missing := [s for s in _SLOT.findall(recipe.url) if s not in slots]:
         raise RecipeError(f"the {recipe.domain} recipe needs a {' and a '.join(missing)} to search")

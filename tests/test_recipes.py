@@ -192,8 +192,9 @@ async def test_site_search_uses_the_recipe_unless_turned_off(monkeypatch, tmp_pa
     monkeypatch.delenv("CARSTAT_RECIPES")
     res, _url = await site_search.fetch(router, req)
     assert res.meta["recipe"] == "sauto.cz@1" and all("/api/v1/" in u for u in site.log)
+    # this recipe's names were written by hand: another one is searched as on any site, not refused
     unknown, _url = await site_search.fetch(router, req.model_copy(update={"query": "Tesla 3"}))
-    assert unknown.status == JobStatus.NEEDS_HUMAN and "not a name" in unknown.meta["site_search"]
+    assert "recipe" not in unknown.meta
 
 
 async def test_the_http_fetcher_hands_a_json_answer_through(tmp_path):

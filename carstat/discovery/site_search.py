@@ -482,11 +482,12 @@ async def fetch(router: Router, req: FetchRequest) -> tuple[FetchResult, str | N
 
     if get_settings().recipes and wants_site_search(req) and req.site and req.query:
         from carstat.recipes import load, replay
+        from carstat.recipes.model import covers
 
         s = get_settings()
         # a set-up site is replayed exactly, with its own checks: never guessed at
-        if recipe := load(req.site, s.home):
-            asked = merge(parse(clean_query(req.query)), req.filters)
+        asked = merge(parse(clean_query(req.query)), req.filters)
+        if (recipe := load(req.site, s.home)) and covers(recipe, asked):
             return await replay(router, recipe, req, asked, cap=s.max_pages_cap, home=s.home)
     learned: dict[str, Any] = {}
     res, url = await _search(router, req, learned)
